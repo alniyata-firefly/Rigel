@@ -675,6 +675,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "h3"
+version = "0.0.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10872b55cfb02a821b69dc7cf8dc6a71d6af25eb9a79662bec4a9d016056b3be"
+dependencies = [
+ "bytes",
+ "fastrand",
+ "futures-util",
+ "http",
+ "pin-project-lite",
+ "tokio",
+]
+
+[[package]]
+name = "h3-quinn"
+version = "0.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b2e732c8d91a74731663ac8479ab505042fbf547b9a207213ab7fbcbfc4f8b4"
+dependencies = [
+ "bytes",
+ "futures",
+ "h3",
+ "quinn",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1008,6 +1036,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipnetwork"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf466541e9d546596ee94f9f69590f89473455f88372423e0008fc1a7daf100e"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1060,12 +1097,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "linux-raw-sys"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
-
-[[package]]
 name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1106,6 +1137,18 @@ name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
+
+[[package]]
+name = "maxminddb"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6087e5d8ea14861bb7c7f573afbc7be3798d3ef0fae87ec4fd9a4de9a127c3c"
+dependencies = [
+ "ipnetwork",
+ "log",
+ "memchr",
+ "serde",
+]
 
 [[package]]
 name = "memchr"
@@ -1284,6 +1327,7 @@ checksum = "4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11"
 dependencies = [
  "bytes",
  "cfg_aliases",
+ "futures-io",
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",
@@ -1488,13 +1532,14 @@ dependencies = [
 
 [[package]]
 name = "rigel"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "rigel-api",
  "rigel-core",
+ "rigel-engine",
  "rigel-net",
- "rigel-plugins",
  "rigel-proto",
  "rustls",
  "tokio",
@@ -1504,7 +1549,7 @@ dependencies = [
 
 [[package]]
 name = "rigel-api"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1512,8 +1557,8 @@ dependencies = [
  "http",
  "libc",
  "rigel-core",
+ "rigel-engine",
  "rigel-net",
- "rigel-plugins",
  "rigel-proto",
  "rust-embed",
  "serde",
@@ -1528,7 +1573,7 @@ dependencies = [
 
 [[package]]
 name = "rigel-core"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -1536,6 +1581,8 @@ dependencies = [
  "chrono",
  "dashmap",
  "hex",
+ "ipnet",
+ "regex",
  "rigel-proto",
  "serde",
  "serde_json",
@@ -1549,14 +1596,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "rigel-engine"
+version = "0.1.0"
+dependencies = [
+ "ahash",
+ "arc-swap",
+ "async-trait",
+ "bytes",
+ "chrono",
+ "dashmap",
+ "futures",
+ "hex",
+ "ipnet",
+ "libc",
+ "maxminddb",
+ "regex",
+ "reqwest",
+ "rigel-core",
+ "rigel-net",
+ "rigel-proto",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "socket2",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "rigel-net"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "arc-swap",
  "axum",
  "base64 0.22.1",
  "bytes",
  "dashmap",
+ "futures",
+ "h3",
+ "h3-quinn",
  "http",
  "http-body-util",
  "hyper",
@@ -1582,39 +1662,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "rigel-plugins"
-version = "1.0.0"
-dependencies = [
- "ahash",
- "arc-swap",
- "async-trait",
- "bytes",
- "chrono",
- "dashmap",
- "futures",
- "hex",
- "ipnet",
- "libc",
- "rand 0.10.3",
- "regex",
- "reqwest",
- "rigel-core",
- "rigel-net",
- "rigel-proto",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "smallvec",
- "tempfile",
- "tokio",
- "tracing",
- "url",
-]
-
-[[package]]
 name = "rigel-proto"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "hickory-proto",
@@ -1703,19 +1752,6 @@ name = "rustc-hash"
 version = "2.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
-
-[[package]]
-name = "rustix"
-version = "1.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
-dependencies = [
- "bitflags",
- "errno",
- "libc",
- "linux-raw-sys",
- "windows-sys 0.61.2",
-]
 
 [[package]]
 name = "rustls"
@@ -2026,19 +2062,6 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-io-kit",
  "windows",
-]
-
-[[package]]
-name = "tempfile"
-version = "3.27.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
-dependencies = [
- "fastrand",
- "getrandom 0.4.3",
- "once_cell",
- "rustix",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

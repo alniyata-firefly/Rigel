@@ -1,224 +1,425 @@
 {
+  "version": "0.1.0",
   "log": {
     "level": "info"
   },
   "server": {
     "any_policy": "refuse",
+    "block_non_in_recursion": true,
     "max_inflight_queries": 4096,
     "max_outbound_inflight": 2048,
-    "block_non_in_recursion": true
+    "bootstrap_dns": ["223.5.5.5:53", "1.1.1.1:53"],
+    "tcp_idle_timeout_secs": 30,
+    "max_tcp_pipeline_inflight": 16
   },
   "api": {
-    "listen": "127.0.0.1:19299"
+    "listen": "127.0.0.1:9090",
+    "cors_origins": []
   },
   "listeners": [
-    { "tag": "dns_udp", "protocol": "udp", "listen": ":5353", "entry": "main" },
-    { "tag": "dns_tcp", "protocol": "tcp", "listen": ":5353", "entry": "main" }
-  ],
-  "plugins": [
     {
-      "tag": "recorder",
-      "type": "query_recorder",
-      "args": {
-        "storage": "memory",
-        "ring_size": 2000,
-        "retention_days": 90,
-        "enable_trace": true
-      }
+      "id": "dns_udp",
+      "protocol": "udp",
+      "listen": "[::]:53",
+      "workflow": "main",
+      "udp_workers": 0
     },
     {
-      "tag": "lan_hosts",
-      "type": "local_discovery",
-      "args": {
+      "id": "dns_tcp",
+      "protocol": "tcp",
+      "listen": "[::]:53",
+      "workflow": "main",
+      "max_conns": 1024,
+      "max_conns_per_ip": 64
+    }
+  ],
+  "resources": {
+    "upstreams": [
+      {
+        "id": "up_cn",
+        "name": "国内主上游组",
+        "concurrent": 2,
+        "selection": "prefer_positive",
+        "ecs_refresh_secs": 1800,
+        "respect_client_ecs_privacy": true,
+        "servers": [
+          {
+            "id": "alidns_udp",
+            "addr": "udp://223.5.5.5:53",
+            "timeout_secs": 3,
+            "max_inflight": 512,
+            "idle_timeout_secs": 30
+          },
+          {
+            "id": "dnspod_udp",
+            "addr": "udp://119.29.29.29:53",
+            "timeout_secs": 3,
+            "max_inflight": 512,
+            "idle_timeout_secs": 30
+          }
+        ]
+      },
+      {
+        "id": "up_global",
+        "name": "海外加密上游组",
+        "concurrent": 2,
+        "selection": "fastest",
+        "ecs_refresh_secs": 1800,
+        "respect_client_ecs_privacy": true,
+        "servers": [
+          {
+            "id": "cloudflare_doh",
+            "addr": "https://1.1.1.1/dns-query",
+            "timeout_secs": 4,
+            "max_inflight": 512,
+            "idle_timeout_secs": 30
+          },
+          {
+            "id": "google_dot",
+            "addr": "tls://dns.google:853",
+            "dial_addr": "8.8.8.8:853",
+            "timeout_secs": 4,
+            "max_inflight": 512,
+            "idle_timeout_secs": 30
+          }
+        ]
+      }
+    ],
+    "domain_sets": [
+      {
+        "id": "ds_china",
+        "name": "国内常用域名集",
+        "kind": "static",
+        "rules": [
+          "domain:cn",
+          "domain:qq.com",
+          "domain:weixin.qq.com",
+          "domain:bilibili.com",
+          "domain:baidu.com",
+          "domain:taobao.com",
+          "domain:jd.com",
+          "domain:163.com"
+        ]
+      },
+      {
+        "id": "ds_learned_global",
+        "name": "自动学习海外域名",
+        "kind": "dynamic",
+        "ttl_secs": 3600,
+        "max_entries": 4096
+      }
+    ],
+    "ip_sets": [
+      {
+        "id": "ip_private",
+        "name": "内网与保留地址",
+        "cidrs": [
+          "10.0.0.0/8",
+          "172.16.0.0/12",
+          "192.168.0.0/16",
+          "fc00::/7",
+          "fe80::/10"
+        ]
+      }
+    ],
+    "adblocks": [
+      {
+        "id": "ad_main",
+        "name": "基础广告过滤",
+        "rules": [
+          "||ads.example.com^",
+          "||tracker.example.net^",
+          "||metrics.example.org^"
+        ],
+        "subscriptions": [],
+        "enable_cname_cloaking": true
+      }
+    ],
+    "local_dns": [
+      {
+        "id": "lan_main",
+        "name": "局域网本地解析",
         "domain_suffix": "lan",
-        "hosts_files": ["/etc/hosts"],
-        "static_devices": {
-          "192.0.2.1": "gateway"
-        },
         "ttl": 60,
         "block_private_ptr": true,
-        "block_unqualified": true
-      }
-    },
-    {
-      "tag": "ad_rules",
-      "type": "adguard_rule",
-      "args": {
-        "rules": [],
-        "files": [],
-        "subscriptions": [],
-        "update_interval_secs": 86400
-      }
-    },
-    {
-      "tag": "cname_ad_check",
-      "type": "cname_cloaking",
-      "args": { "rules": ["ad_rules"] }
-    },
-    {
-      "tag": "rebind_check",
-      "type": "resp_ip_class",
-      "args": { "classes": ["private", "loopback", "link_local"], "mode": "any" }
-    },
-    {
-      "tag": "reject_ad",
-      "type": "reject",
-      "args": { "rcode": "NXDOMAIN", "ede_code": "blocked", "ede_text": "blocked by adguard rule" }
-    },
-    {
-      "tag": "reject_rebind",
-      "type": "reject",
-      "args": { "rcode": "REFUSED", "ede_code": "filtered", "ede_text": "dns rebinding protection" }
-    },
-    {
-      "tag": "domain_rules",
-      "type": "domain_classifier",
-      "args": {
-        "default_group": "cn"
-      }
-    },
-    {
-      "tag": "is_foreign",
-      "type": "domain_group",
-      "args": { "classifier": "domain_rules", "group": "foreign" }
-    },
-    {
-      "tag": "learned_foreign",
-      "type": "dynamic_domain_set",
-      "args": { "ttl_secs": 3600, "max_entries": 4096 }
-    },
-    {
-      "tag": "cn_forward",
-      "type": "forward",
-      "args": {
-        "concurrent": 2,
-        "response_selection": "prefer_positive",
-        "ecs_refresh_secs": 0,
-        "upstreams": [
-          { "tag": "alidns", "addr": "223.5.5.5:53", "timeout_secs": 3 },
-          { "tag": "dnspod", "addr": "119.29.29.29:53", "timeout_secs": 3 }
+        "block_unqualified": true,
+        "enable_arp_ndp": false,
+        "enable_mdns": false,
+        "enable_llmnr": false,
+        "records": [
+          {
+            "domain": "router.lan",
+            "type": "A",
+            "value": "192.0.2.1"
+          },
+          {
+            "domain": "*.lan",
+            "type": "A",
+            "value": "192.0.2.10"
+          }
         ]
       }
-    },
-    {
-      "tag": "foreign_forward",
-      "type": "forward",
-      "args": {
-        "concurrent": 2,
-        "response_selection": "prefer_positive",
-        "ecs_refresh_secs": 0,
-        "upstreams": [
-          { "tag": "cloudflare", "addr": "1.1.1.1:53", "timeout_secs": 3 },
-          { "tag": "google", "addr": "8.8.8.8:53", "timeout_secs": 3 }
-        ]
+    ],
+    "caches": [
+      {
+        "id": "cache_cn",
+        "name": "国内响应缓存",
+        "max_memory_mb": 64,
+        "max_entries": 65536,
+        "min_ttl_secs": 30,
+        "max_ttl_secs": 3600,
+        "nodata_fallback_ttl_secs": 60,
+        "failure_ttl_secs": 30,
+        "prefetch_enabled": true,
+        "prefetch_min_hits": 3
+      },
+      {
+        "id": "cache_global",
+        "name": "海外响应缓存",
+        "max_memory_mb": 64,
+        "max_entries": 65536,
+        "min_ttl_secs": 30,
+        "max_ttl_secs": 3600,
+        "nodata_fallback_ttl_secs": 60,
+        "failure_ttl_secs": 30,
+        "prefetch_enabled": true,
+        "prefetch_min_hits": 3
       }
-    },
-    {
-      "tag": "cn_cache",
-      "type": "cache",
-      "args": {
-        "max_memory_mb": 128,
-        "max_entries": 100000,
-        "nodata_fallback_ttl_secs": 30,
-        "failure_ttl_secs": 5,
-        "min_ttl_secs": 1,
-        "max_ttl_secs": 86400
-      }
-    },
-    {
-      "tag": "foreign_cache",
-      "type": "cache",
-      "args": {
-        "max_memory_mb": 128,
-        "max_entries": 100000,
-        "nodata_fallback_ttl_secs": 30,
-        "failure_ttl_secs": 5,
-        "min_ttl_secs": 1,
-        "max_ttl_secs": 86400
-      }
-    },
-    {
-      "tag": "cn_selector",
-      "type": "ip_selector",
-      "args": {
-        "mode": "best_within_budget",
+    ],
+    "optimizers": [
+      {
+        "id": "opt_cn",
+        "name": "国内优选与双栈控制",
+        "enable_ip_selection": true,
+        "selection_mode": "best_within_budget",
+        "probe_mode": "tcp",
         "probe_ports": [443, 80],
         "probe_timeout_ms": 1200,
-        "budget_ms": 160,
-        "cache_ttl_secs": 300,
-        "fail_ttl_secs": 30,
-        "max_concurrent_probes": 64,
+        "budget_ms": 350,
         "max_results": 4,
+        "dualstack_mode": "latency_select",
+        "latency_threshold_ms": 20,
         "dnssec_policy": "skip"
       }
-    },
-    {
-      "tag": "dualstack",
-      "type": "smart_dualstack",
-      "args": {
-        "mode": "dual",
-        "latency_threshold_ms": 30,
-        "cache_size": 4096
+    ],
+    "rate_limits": [
+      {
+        "id": "rl_udp",
+        "name": "UDP 放大与限速防护",
+        "mode": "udp_rrl",
+        "v4_prefix": 24,
+        "v6_prefix": 56,
+        "responses_per_second": 120,
+        "nxdomains_per_second": 40,
+        "errors_per_second": 40,
+        "window_secs": 5,
+        "slip": 2,
+        "max_buckets": 65536,
+        "allowlist": ["127.0.0.1/32", "::1/128"]
       }
-    },
-    {
-      "tag": "ttl_15s",
-      "type": "ttl",
-      "args": { "min": 1, "max": 15 }
-    },
-    {
-      "tag": "cn_seq",
-      "type": "sequence",
-      "args": [
-        { "exec": "$dualstack" },
-        { "exec": "$cn_cache" },
-        { "exec": "$cn_selector" },
-        { "exec": "$cn_forward" }
-      ]
-    },
-    {
-      "tag": "cn_degraded_seq",
-      "type": "sequence",
-      "args": [
-        { "exec": "$cn_forward" },
-        { "exec": "$ttl_15s" }
-      ]
-    },
-    {
-      "tag": "foreign_seq",
-      "type": "sequence",
-      "args": [
-        { "exec": "$foreign_cache" },
-        { "exec": "$foreign_forward" }
-      ]
-    },
-    {
-      "tag": "foreign_safe",
-      "type": "health_fallback",
-      "args": {
-        "primary": "foreign_seq",
-        "secondary": "cn_degraded_seq",
-        "failure_threshold": 3,
-        "recovery_successes": 2,
-        "probe_interval_secs": 15,
-        "max_backoff_secs": 120,
-        "probe_domain": "www.gstatic.com",
-        "timeout_ms": 3000,
-        "bypass_secondary_cache": true
+    ],
+    "log_stores": [
+      {
+        "id": "log_main",
+        "name": "实时查询日志",
+        "storage": "memory",
+        "ring_size": 2000,
+        "retention_days": 30,
+        "restore_stats_on_start": true,
+        "enable_trace": true
       }
-    },
+    ]
+  },
+  "workflows": [
     {
-      "tag": "main",
-      "type": "sequence",
-      "args": [
-        { "exec": "$recorder" },
-        { "exec": "$lan_hosts" },
-        { "matches": ["$ad_rules"], "exec": "$reject_ad" },
-        { "matches": ["$learned_foreign"], "exec": "goto $foreign_safe" },
-        { "matches": ["$is_foreign"], "exec": "goto $foreign_safe" },
-        { "exec": "$cn_seq" },
-        { "matches": ["$cname_ad_check"], "exec": "$reject_ad" },
-        { "matches": ["$rebind_check"], "exec": "$reject_rebind" }
+      "id": "main",
+      "name": "默认双线智能分流",
+      "is_subflow": false,
+      "nodes": [
+        {
+          "id": "entry",
+          "label": "请求入口",
+          "position": { "x": 40, "y": 240 },
+          "config": {
+            "type": "entry",
+            "log_store_id": "log_main"
+          }
+        },
+        {
+          "id": "rrl_guard",
+          "label": "UDP 限速防护",
+          "position": { "x": 270, "y": 240 },
+          "config": {
+            "type": "rate_limit",
+            "rate_limit_id": "rl_udp"
+          }
+        },
+        {
+          "id": "route_switch",
+          "label": "智能分流网关",
+          "position": { "x": 520, "y": 210 },
+          "config": {
+            "type": "switch",
+            "cases": [
+              {
+                "id": "adblock",
+                "label": "广告拦截",
+                "condition": {
+                  "logic": "rule",
+                  "field": "qname",
+                  "op": "in_adblock",
+                  "value": "ad_main"
+                }
+              },
+              {
+                "id": "local",
+                "label": "内网域名",
+                "condition": {
+                  "logic": "rule",
+                  "field": "qname_is_lan_tld",
+                  "op": "eq",
+                  "value": true
+                }
+              },
+              {
+                "id": "china",
+                "label": "国内域名",
+                "condition": {
+                  "logic": "rule",
+                  "field": "qname",
+                  "op": "in_dataset",
+                  "value": "ds_china"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "resp_adblock",
+          "label": "拦截返回",
+          "position": { "x": 820, "y": 20 },
+          "config": {
+            "type": "respond",
+            "mode": "adblock_rewrite",
+            "adblock_id": "ad_main",
+            "rcode": "NXDOMAIN",
+            "ede_code": "blocked"
+          }
+        },
+        {
+          "id": "resp_local",
+          "label": "本地解析返回",
+          "position": { "x": 820, "y": 140 },
+          "config": {
+            "type": "respond",
+            "mode": "local_dns",
+            "local_dns_id": "lan_main"
+          }
+        },
+        {
+          "id": "cache_cn_node",
+          "label": "国内缓存",
+          "position": { "x": 820, "y": 270 },
+          "config": {
+            "type": "cache",
+            "cache_id": "cache_cn"
+          }
+        },
+        {
+          "id": "query_cn",
+          "label": "国内上游查询",
+          "position": { "x": 1080, "y": 290 },
+          "config": {
+            "type": "query",
+            "strategy": "single",
+            "upstreams": [{ "upstream_id": "up_cn", "weight": 1 }],
+            "route_label": "cn"
+          }
+        },
+        {
+          "id": "opt_cn_node",
+          "label": "国内结果优选",
+          "position": { "x": 1340, "y": 290 },
+          "config": {
+            "type": "optimize",
+            "optimizer_id": "opt_cn"
+          }
+        },
+        {
+          "id": "cache_global_node",
+          "label": "海外缓存",
+          "position": { "x": 820, "y": 430 },
+          "config": {
+            "type": "cache",
+            "cache_id": "cache_global"
+          }
+        },
+        {
+          "id": "query_global",
+          "label": "海外加密查询",
+          "position": { "x": 1080, "y": 450 },
+          "config": {
+            "type": "query",
+            "strategy": "single",
+            "upstreams": [{ "upstream_id": "up_global", "weight": 1 }],
+            "route_label": "global",
+            "health": {
+              "enabled": true,
+              "failure_threshold": 3,
+              "recovery_successes": 2,
+              "probe_domain": "cloudflare.com",
+              "probe_interval_secs": 30
+            }
+          }
+        },
+        {
+          "id": "transform_clean",
+          "label": "响应整理",
+          "position": { "x": 1590, "y": 370 },
+          "config": {
+            "type": "transform",
+            "ttl_min": 30,
+            "ttl_max": 3600,
+            "strip_svcb_params": ["ipv6hint"]
+          }
+        },
+        {
+          "id": "resp_pass",
+          "label": "正常返回",
+          "position": { "x": 1830, "y": 370 },
+          "config": {
+            "type": "respond",
+            "mode": "passthrough"
+          }
+        },
+        {
+          "id": "resp_drop",
+          "label": "限速丢弃",
+          "position": { "x": 520, "y": 470 },
+          "config": {
+            "type": "respond",
+            "mode": "drop"
+          }
+        }
+      ],
+      "edges": [
+        { "id": "e1", "from_node": "entry", "from_port": "out", "to_node": "rrl_guard" },
+        { "id": "e2", "from_node": "rrl_guard", "from_port": "pass", "to_node": "route_switch" },
+        { "id": "e3", "from_node": "rrl_guard", "from_port": "exceeded", "to_node": "resp_drop" },
+        { "id": "e5", "from_node": "route_switch", "from_port": "adblock", "to_node": "resp_adblock" },
+        { "id": "e6", "from_node": "route_switch", "from_port": "local", "to_node": "resp_local" },
+        { "id": "e7", "from_node": "route_switch", "from_port": "china", "to_node": "cache_cn_node" },
+        { "id": "e8", "from_node": "route_switch", "from_port": "default", "to_node": "cache_global_node" },
+        { "id": "e9", "from_node": "cache_cn_node", "from_port": "hit", "to_node": "resp_pass" },
+        { "id": "e10", "from_node": "cache_cn_node", "from_port": "miss", "to_node": "query_cn" },
+        { "id": "e11", "from_node": "query_cn", "from_port": "ok", "to_node": "opt_cn_node" },
+        { "id": "e12", "from_node": "query_cn", "from_port": "error", "to_node": "resp_pass" },
+        { "id": "e13", "from_node": "opt_cn_node", "from_port": "out", "to_node": "transform_clean" },
+        { "id": "e14", "from_node": "cache_global_node", "from_port": "hit", "to_node": "resp_pass" },
+        { "id": "e15", "from_node": "cache_global_node", "from_port": "miss", "to_node": "query_global" },
+        { "id": "e16", "from_node": "query_global", "from_port": "ok", "to_node": "transform_clean" },
+        { "id": "e17", "from_node": "query_global", "from_port": "degraded", "to_node": "query_cn" },
+        { "id": "e18", "from_node": "transform_clean", "from_port": "out", "to_node": "resp_pass" }
       ]
     }
   ]

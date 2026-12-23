@@ -1,8 +1,10 @@
 use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use arc_swap::ArcSwapOption;
 use chrono::Utc;
 use dashmap::DashMap;
 use rigel_proto::{Message, ResponseCode};
@@ -28,6 +30,8 @@ pub fn escape_prom_label(raw: &str) -> String {
     }
     out
 }
+
+pub type DeviceNameResolver = Arc<dyn Fn(IpAddr) -> Option<String> + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LogEntry {
@@ -96,7 +100,6 @@ impl LogBuffer {
     }
 }
 
-/// Tracing layer feeding the live in-memory ring and SSE stream.
 pub struct RingLogLayer {
     buffer: Arc<LogBuffer>,
 }
@@ -152,6 +155,8 @@ impl<S: Subscriber> Layer<S> for RingLogLayer {
 pub struct TopItem {
     pub key: String,
     pub count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -169,8 +174,6 @@ pub struct OverviewStatsSnapshot {
     pub top_clients: Vec<TopItem>,
 }
 
-/// RAII guard that guarantees `ServerStats.inflight` is always decremented,
-/// even on early rejections, cancellations, or unexpected unwinds.
 pub struct InflightGuard<'a> {
     stats: &'a ServerStats,
     finished: bool,
@@ -222,8 +225,7 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
-/// Process-wide lightweight server metrics for Overview + Prometheus.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ServerStats {
     pub total_queries: AtomicU64,
     pub inflight: AtomicU64,
@@ -238,6 +240,16 @@ pub struct ServerStats {
     client_counts: DashMap<String, AtomicU64>,
     domain_pruning: AtomicBool,
     client_pruning: AtomicBool,
+    device_resolver: ArcSwapOption<DeviceNameResolver>,
+}
+
+impl std::fmt::Debug for ServerStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerStats")
+            .field("total_queries", &self.total_queries.load(Ordering::Relaxed))
+            .field("inflight", &self.inflight.load(Ordering::Relaxed))
+            .finish()
+    }
 }
 
 impl ServerStats {
@@ -245,18 +257,59 @@ impl ServerStats {
         Self::default()
     }
 
-    pub fn on_start(&self) {
-        self.inflight.fetch_add(1, Ordering::Relaxed);
+    pub fn set_device_resolver(&self, resolver: Option<DeviceNameResolver>) {
+        self.device_resolver.store(resolver.map(Arc::new));
     }
 
-    pub fn on_finish(
+    pub fn resolve_device_name(&self, ip: IpAddr) -> Option<String> {
+        let guard = self.device_resolver.load();
+        guard.as_ref().and_then(|f| f(ip))
+    }
+
+    /// Restore summary counters on startup from SQLite history when enabled.
+    pub fn restore_summary(
         &self,
-        elapsed: Duration,
-        ctx: &QueryContext,
-        response: &Message,
-        failed: bool,
+        total: u64,
+        cache_hits: u64,
+        blocked: u64,
+        errors: u64,
+        avg_latency_ms: f64,
+        rcodes: HashMap<String, u64>,
+        qtypes: HashMap<String, u64>,
+        protocols: HashMap<String, u64>,
+        top_domains: Vec<(String, u64)>,
+        top_clients: Vec<(String, u64)>,
     ) {
-        self.on_finish_rcode(elapsed, ctx, response.response_code(), failed);
+        if self.total_queries.load(Ordering::Relaxed) > 0 || total == 0 {
+            return;
+        }
+        self.total_queries.fetch_add(total, Ordering::Relaxed);
+        self.cache_hits.fetch_add(cache_hits, Ordering::Relaxed);
+        self.blocked_total.fetch_add(blocked, Ordering::Relaxed);
+        self.error_total.fetch_add(errors, Ordering::Relaxed);
+        self.latency_us_sum.fetch_add(
+            ((avg_latency_ms * 1000.0) * total as f64) as u64,
+            Ordering::Relaxed,
+        );
+        for (k, v) in rcodes {
+            self.rcode_counts.insert(k, AtomicU64::new(v));
+        }
+        for (k, v) in qtypes {
+            self.qtype_counts.insert(k, AtomicU64::new(v));
+        }
+        for (k, v) in protocols {
+            self.protocol_counts.insert(k, AtomicU64::new(v));
+        }
+        for (k, v) in top_domains {
+            self.domain_counts.insert(k, AtomicU64::new(v));
+        }
+        for (k, v) in top_clients {
+            self.client_counts.insert(k, AtomicU64::new(v));
+        }
+    }
+
+    pub fn on_start(&self) {
+        self.inflight.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn on_finish_early(
@@ -268,12 +321,14 @@ impl ServerStats {
     ) {
         self.inflight.fetch_sub(1, Ordering::Relaxed);
         self.total_queries.fetch_add(1, Ordering::Relaxed);
-        self.latency_us_sum
-            .fetch_add(elapsed.as_micros().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        self.latency_us_sum.fetch_add(
+            elapsed.as_micros().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
         if rcode == ResponseCode::ServFail {
             self.error_total.fetch_add(1, Ordering::Relaxed);
         }
-        inc_bounded(&self.rcode_counts, rcode.to_string(), 64, None);
+        inc_bounded(&self.rcode_counts, rigel_proto::response_code_mnemonic(rcode), 64, None);
         inc_bounded(
             &self.protocol_counts,
             ingress.protocol.as_str().to_string(),
@@ -300,8 +355,10 @@ impl ServerStats {
     ) {
         self.inflight.fetch_sub(1, Ordering::Relaxed);
         self.total_queries.fetch_add(1, Ordering::Relaxed);
-        self.latency_us_sum
-            .fetch_add(elapsed.as_micros().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        self.latency_us_sum.fetch_add(
+            elapsed.as_micros().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
         if ctx.cache_hit {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
         }
@@ -312,7 +369,7 @@ impl ServerStats {
             self.error_total.fetch_add(1, Ordering::Relaxed);
         }
 
-        inc_bounded(&self.rcode_counts, rcode.to_string(), 64, None);
+        inc_bounded(&self.rcode_counts, rigel_proto::response_code_mnemonic(rcode), 64, None);
         inc_bounded(
             &self.protocol_counts,
             ctx.ingress.protocol.as_str().to_string(),
@@ -346,6 +403,15 @@ impl ServerStats {
         } else {
             0.0
         };
+        let top_clients = top_n(&self.client_counts, 15)
+            .into_iter()
+            .map(|mut item| {
+                if let Ok(ip) = item.key.parse::<IpAddr>() {
+                    item.label = self.resolve_device_name(ip);
+                }
+                item
+            })
+            .collect();
         OverviewStatsSnapshot {
             total_queries: total,
             inflight: self.inflight.load(Ordering::Relaxed),
@@ -357,7 +423,7 @@ impl ServerStats {
             qtype_counts: map_to_hash(&self.qtype_counts),
             protocol_counts: map_to_hash(&self.protocol_counts),
             top_domains: top_n(&self.domain_counts, 15),
-            top_clients: top_n(&self.client_counts, 15),
+            top_clients,
         }
     }
 
@@ -435,8 +501,6 @@ impl ServerStats {
     }
 }
 
-/// Lossy-counting bounded counter map: prevents permanent lockup at `max_keys`
-/// by pruning low-frequency cold keys when full.
 fn inc_bounded(
     map: &DashMap<String, AtomicU64>,
     key: String,
@@ -453,7 +517,6 @@ fn inc_bounded(
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
     {
-        // Decay counters and drop cold entries (count <= 1) to make room for fresh traffic.
         let mut to_remove = Vec::new();
         for kv in map.iter() {
             let v = kv.value().load(Ordering::Relaxed);
@@ -466,7 +529,6 @@ fn inc_bounded(
         for k in to_remove {
             map.remove(&k);
         }
-        // If still above 75% capacity, drop the lowest remaining keys.
         if map.len() >= (max_keys * 3) / 4 {
             let mut items: Vec<(String, u64)> = map
                 .iter()
@@ -499,6 +561,7 @@ fn top_n(map: &DashMap<String, AtomicU64>, limit: usize) -> Vec<TopItem> {
         .map(|kv| TopItem {
             key: kv.key().clone(),
             count: kv.value().load(Ordering::Relaxed),
+            label: None,
         })
         .collect();
     items.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));

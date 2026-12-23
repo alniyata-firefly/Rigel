@@ -8,7 +8,7 @@ license.workspace = true
 rigel-proto = { path = "../rigel-proto" }
 rigel-core = { path = "../rigel-core" }
 rigel-net = { path = "../rigel-net" }
-rigel-plugins = { path = "../rigel-plugins" }
+rigel-engine = { path = "../rigel-engine" }
 axum.workspace = true
 base64.workspace = true
 futures.workspace = true

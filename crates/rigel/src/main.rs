@@ -1,22 +1,22 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use rigel_api::{ApiState, serve_api};
 use rigel_core::{
-    ActionPlugin, BuiltPlugin, PluginInitCtx, ReloadStash, RingLogLayer, RulePlugin,
-    RuntimeManager, global_log_buffer, load_config_file,
+    EngineBuilder, RingLogLayer, RuntimeManager, global_log_buffer, load_config_file,
+    validate_config_graph,
 };
+use rigel_engine::RigelEngineBuilder;
 use rigel_net::ListenerHost;
-use rigel_plugins::{build_default_registry, install_reload_extractors};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 #[derive(Parser)]
-#[command(name = "rigel", version, about = "Rigel Atomic DNS Engine")]
+#[command(name = "rigel", version, about = "Rigel Visual DAG DNS Engine")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -29,7 +29,7 @@ enum Commands {
         #[arg(short = 'c', long = "config")]
         config: PathBuf,
     },
-    /// Validate configuration syntax, plugin schemas, dry-run construction, and dependency graph.
+    /// Validate configuration syntax, resources, conditions, and workflow DAGs.
     Check {
         #[arg(short = 'c', long = "config")]
         config: PathBuf,
@@ -48,46 +48,34 @@ async fn main() {
             println!("rigel {}", env!("CARGO_PKG_VERSION"));
         }
         Commands::Check { config } => {
-            let registry = build_default_registry();
+            let builder = RigelEngineBuilder;
             let result = load_config_file(&config).and_then(|(_raw, cfg)| {
-                let graph = registry.validate_graph(&cfg)?;
-                // Dry-run construct every plugin to catch argument schema / file errors (`C08`).
-                let spec_map: HashMap<&str, _> =
-                    cfg.plugins.iter().map(|p| (p.tag.as_str(), p)).collect();
-                let mut rules: HashMap<String, Arc<dyn RulePlugin>> = HashMap::new();
-                let mut actions: HashMap<String, Arc<dyn ActionPlugin>> = HashMap::new();
-                let stash = ReloadStash::default();
-                for tag in &graph.init_order {
-                    let spec = spec_map[tag.as_str()];
-                    let factory = registry.get(&spec.plugin_type).unwrap();
-                    let init_ctx = PluginInitCtx {
-                        rules: &rules,
-                        actions: &actions,
-                        registry: &registry,
-                        reload_stash: &stash,
-                        server: &cfg.server,
-                    };
-                    match factory.build(spec, &init_ctx)? {
-                        BuiltPlugin::Rule(r) => {
-                            rules.insert(tag.clone(), r);
-                        }
-                        BuiltPlugin::Action(a) => {
-                            actions.insert(tag.clone(), a);
-                        }
-                    }
-                }
-                Ok((cfg, graph))
+                let report = validate_config_graph(&cfg)?;
+                builder.dry_run_validate(&cfg, &report)?;
+                Ok((cfg, report))
             });
 
             match result {
-                Ok((cfg, graph)) => {
+                Ok((cfg, report)) => {
                     println!(
-                        "OK: {} listeners, {} plugins, init order: {}",
+                        "OK: version {}, {} listeners, {} workflows, {} upstreams, {} caches, {} rate_limits",
+                        cfg.version,
                         cfg.listeners.len(),
-                        cfg.plugins.len(),
-                        graph.init_order.join(" -> ")
+                        cfg.workflows.len(),
+                        cfg.resources.upstreams.len(),
+                        cfg.resources.caches.len(),
+                        cfg.resources.rate_limits.len(),
                     );
-                    for w in &graph.warnings {
+                    for wf in &report.workflows {
+                        println!(
+                            "  workflow '{}': {} nodes, {} edges (topo: {})",
+                            wf.id,
+                            wf.node_count,
+                            wf.edge_count,
+                            wf.topological_order.join(" -> ")
+                        );
+                    }
+                    for w in &report.warnings {
                         eprintln!("WARNING: {w}");
                     }
                 }
@@ -98,8 +86,6 @@ async fn main() {
             }
         }
         Commands::Start { config } => {
-            // Pre-read `log.level` from config file before initializing tracing (`D01`).
-            // `RUST_LOG` environment variable still takes highest priority if set.
             let configured_level = load_config_file(&config)
                 .ok()
                 .map(|(_, cfg)| cfg.log.level)
@@ -115,15 +101,14 @@ async fn main() {
                 .with(RingLogLayer::new(log_buffer.clone()))
                 .init();
 
-            let registry = Arc::new(build_default_registry());
-            let manager = match RuntimeManager::initialize(config.clone(), registry).await {
+            let builder: Arc<dyn EngineBuilder> = Arc::new(RigelEngineBuilder);
+            let manager = match RuntimeManager::initialize(config.clone(), builder).await {
                 Ok(m) => m,
                 Err(e) => {
                     error!(error = %e, "failed to initialize Rigel runtime");
                     std::process::exit(1);
                 }
             };
-            install_reload_extractors(&manager);
 
             let listeners = Arc::new(ListenerHost::new(manager.clone()));
             let initial_listeners = manager.current().config.listeners.clone();
@@ -145,9 +130,13 @@ async fn main() {
                 })
             });
 
-            // Spawn Unix SIGHUP zero-downtime hot reload listener (`D01`).
             #[cfg(unix)]
             spawn_sighup_reloader(manager.clone(), listeners.clone(), shutdown_rx.clone());
+
+            #[cfg(unix)]
+            spawn_systemd_watchdog(shutdown_rx.clone());
+
+            sd_notify("READY=1\nSTATUS=Rigel DNS engine running");
 
             info!(
                 version = env!("CARGO_PKG_VERSION"),
@@ -156,6 +145,7 @@ async fn main() {
             );
 
             wait_for_shutdown_signal().await;
+            sd_notify("STOPPING=1\nSTATUS=Rigel draining");
             info!("shutdown signal received, draining Rigel");
             let _ = shutdown_tx.send(true);
             listeners.stop_all().await;
@@ -166,6 +156,82 @@ async fn main() {
             info!("Rigel stopped cleanly");
         }
     }
+}
+
+/// Zero-dependency systemd `sd_notify(3)` sender over Unix datagram socket (`NOTIFY_SOCKET`).
+fn sd_notify(state: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixDatagram;
+        let Ok(sock_path) = std::env::var("NOTIFY_SOCKET") else {
+            return;
+        };
+        if sock_path.is_empty() {
+            return;
+        }
+        let Ok(sock) = UnixDatagram::unbound() else {
+            return;
+        };
+        if let Some(abstract_name) = sock_path.strip_prefix('@') {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::linux::net::SocketAddrExt;
+                use std::os::unix::net::SocketAddr as UnixAddr;
+                if let Ok(addr) = UnixAddr::from_abstract_name(abstract_name.as_bytes()) {
+                    let _ = sock.send_to_addr(state.as_bytes(), &addr);
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = abstract_name;
+        } else {
+            let _ = sock.send_to(state.as_bytes(), &sock_path);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = state;
+}
+
+#[cfg(unix)]
+fn monotonic_usec() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid stack `timespec` pointer.
+    unsafe {
+        if libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) == 0 {
+            return (ts.tv_sec as u64)
+                .saturating_mul(1_000_000)
+                .saturating_add((ts.tv_nsec as u64) / 1_000);
+        }
+    }
+    0
+}
+
+#[cfg(unix)]
+fn spawn_systemd_watchdog(mut shutdown: tokio::sync::watch::Receiver<bool>) {
+    let Ok(raw_usec) = std::env::var("WATCHDOG_USEC") else {
+        return;
+    };
+    let Ok(usec) = raw_usec.trim().parse::<u64>() else {
+        return;
+    };
+    if usec < 200_000 {
+        return;
+    }
+    let interval = Duration::from_micros((usec / 2).max(100_000));
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = ticker.tick() => {
+                    sd_notify("WATCHDOG=1");
+                }
+            }
+        }
+    });
 }
 
 #[cfg(unix)]
@@ -187,11 +253,13 @@ fn spawn_sighup_reloader(
                         break;
                     }
                     info!("SIGHUP received, performing 2-phase hot reload");
+                    sd_notify(&format!("RELOADING=1\nMONOTONIC_USEC={}", monotonic_usec()));
                     let _guard = manager.lock_reload().await;
                     let raw = match std::fs::read_to_string(manager.config_path()) {
                         Ok(s) => s,
                         Err(e) => {
                             warn!(error = %e, "SIGHUP reload failed to read config");
+                            sd_notify("READY=1");
                             continue;
                         }
                     };
@@ -199,6 +267,7 @@ fn spawn_sighup_reloader(
                         Ok(p) => p,
                         Err(e) => {
                             warn!(error = %e, "SIGHUP reload rejected invalid config");
+                            sd_notify("READY=1");
                             continue;
                         }
                     };
@@ -210,15 +279,19 @@ fn spawn_sighup_reloader(
                         Err(e) => {
                             warn!(error = %e, "SIGHUP reload listener bind check failed");
                             manager.abort_reload_locked(prepared_rt, &e.to_string()).await;
+                            sd_notify("READY=1");
                             continue;
                         }
                     };
                     if let Err(e) = listeners.commit_sync(prepared_listeners).await {
                         warn!(error = %e, "SIGHUP reload listener commit failed");
                         manager.abort_reload_locked(prepared_rt, &e.to_string()).await;
+                        sd_notify("READY=1");
                         continue;
                     }
+                    listeners.reload_tls_certs().await;
                     let st = manager.commit_reload_locked(prepared_rt).await;
+                    sd_notify("READY=1\nSTATUS=Rigel DNS engine running");
                     info!(version = %st.running_version, "SIGHUP hot reload complete");
                 }
             }

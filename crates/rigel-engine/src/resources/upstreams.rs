@@ -1,0 +1,1045 @@
+//! Upstream groups with EWMA RTT selection, dead-server backoff, dynamic ECS probing,
+//! multi-group `race_merge` IP pool aggregation, weighted load balancing, and
+//! per-Query-node stateful health failover.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use futures::stream::{FuturesUnordered, StreamExt};
+use rigel_core::{
+    IngressMeta, Protocol, QueryContext, QueryHealthConfig, ReloadStash, Result, RigelError,
+    ServerConfig, UpstreamGroupConfig, UpstreamServerConfig, escape_prom_label,
+};
+use rigel_net::{UpstreamConfig, UpstreamMetricsSnapshot, UpstreamTransport};
+use rigel_proto::{
+    ClientSubnet, Message, Query, RecordType, ResponseCode, ResponseDisposition, classify_response,
+    ecs_privacy_zero, extract_answer_ips, mask_ip, merge_positive_addresses, parse_fqdn, set_ecs,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, Semaphore};
+use tracing::{info, warn};
+
+const MAX_ECS_PROBE_BODY_BYTES: usize = 4096;
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionPolicy {
+    Fastest,
+    PreferPositive,
+    Balanced,
+    Consensus,
+}
+
+impl SelectionPolicy {
+    fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fastest" => Ok(Self::Fastest),
+            "prefer_positive" | "" => Ok(Self::PreferPositive),
+            "balanced" => Ok(Self::Balanced),
+            "consensus" => Ok(Self::Consensus),
+            other => Err(RigelError::Config(format!(
+                "upstream selection '{other}' unsupported (use fastest/prefer_positive/balanced/consensus)"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DynamicEcsState {
+    pub server_id: String,
+    pub static_ecs: Option<String>,
+    pub probe_url: Option<String>,
+    pub active_ip: Option<String>,
+    pub active_prefix: Option<u8>,
+    pub source: String,
+    pub updated_at_unix: u64,
+    pub revision: u64,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug)]
+struct UpstreamSlot {
+    spec: UpstreamServerConfig,
+    transport: Arc<UpstreamTransport>,
+    static_ecs: Option<ClientSubnet>,
+    dynamic_ecs: RwLock<Option<(ClientSubnet, DynamicEcsState)>>,
+    ewma_us: AtomicU64,
+    consecutive_errs: AtomicU32,
+    backoff_until_ms: AtomicU64,
+}
+
+impl UpstreamSlot {
+    fn record_success(&self, rtt_us: u64) {
+        self.consecutive_errs.store(0, Ordering::Relaxed);
+        self.backoff_until_ms.store(0, Ordering::Relaxed);
+        let prev = self.ewma_us.load(Ordering::Relaxed);
+        let next = (prev * 3 + rtt_us.max(500)) / 4;
+        self.ewma_us.store(next, Ordering::Relaxed);
+    }
+
+    fn record_slow_cancelled(&self, elapsed_us: u64) {
+        let prev = self.ewma_us.load(Ordering::Relaxed);
+        if elapsed_us > prev {
+            let next = (prev * 3 + elapsed_us.saturating_mul(2)) / 4;
+            self.ewma_us.store(next.min(10_000_000), Ordering::Relaxed);
+        }
+    }
+
+    fn record_failure(&self, is_spoof: bool) {
+        if is_spoof {
+            return;
+        }
+        let errs = self.consecutive_errs.fetch_add(1, Ordering::AcqRel) + 1;
+        let prev = self.ewma_us.load(Ordering::Relaxed);
+        self.ewma_us
+            .store(prev.saturating_mul(2).min(10_000_000), Ordering::Relaxed);
+        if errs >= 3 {
+            let backoff_ms = (1_000u64 << (errs - 3).min(5)).min(30_000);
+            self.backoff_until_ms
+                .store(unix_now_ms().saturating_add(backoff_ms), Ordering::Release);
+        }
+    }
+
+    fn current_ecs(&self) -> Option<ClientSubnet> {
+        if let Ok(guard) = self.dynamic_ecs.read()
+            && let Some((cs, _)) = *guard
+        {
+            return Some(cs);
+        }
+        self.static_ecs
+    }
+
+    fn ecs_status(&self) -> DynamicEcsState {
+        if let Ok(guard) = self.dynamic_ecs.read()
+            && let Some((_, ref state)) = *guard
+        {
+            return state.clone();
+        }
+        DynamicEcsState {
+            server_id: self.spec.id.clone(),
+            static_ecs: self.spec.ecs.clone(),
+            probe_url: self.spec.ecs_probe_url.clone(),
+            active_ip: self.static_ecs.map(|c| c.addr().to_string()),
+            active_prefix: self.static_ecs.map(|c| c.source_prefix()),
+            source: if self.static_ecs.is_some() {
+                "static".into()
+            } else {
+                "none".into()
+            },
+            updated_at_unix: 0,
+            revision: 0,
+            last_error: None,
+        }
+    }
+}
+
+fn parse_ecs_cidr(raw: &str, v4_default: u8, v6_default: u8) -> Result<ClientSubnet> {
+    let s = raw.trim();
+    if let Some((ip_s, p_s)) = s.split_once('/') {
+        let ip: IpAddr = ip_s
+            .parse()
+            .map_err(|_| RigelError::Config(format!("invalid ECS IP '{ip_s}'")))?;
+        let prefix: u8 = p_s
+            .parse()
+            .map_err(|_| RigelError::Config(format!("invalid ECS prefix '{p_s}'")))?;
+        let clamped = match ip {
+            IpAddr::V4(_) => prefix.min(32),
+            IpAddr::V6(_) => prefix.min(128),
+        };
+        Ok(ClientSubnet::new(mask_ip(ip, clamped), clamped, 0))
+    } else {
+        let ip: IpAddr = s
+            .parse()
+            .map_err(|_| RigelError::Config(format!("invalid ECS IP '{s}'")))?;
+        let prefix = match ip {
+            IpAddr::V4(_) => v4_default.min(32),
+            IpAddr::V6(_) => v6_default.min(128),
+        };
+        Ok(ClientSubnet::new(mask_ip(ip, prefix), prefix, 0))
+    }
+}
+
+pub fn is_unspecified_only_answer(msg: &Message) -> bool {
+    let ips = extract_answer_ips(msg);
+    !ips.is_empty() && ips.iter().all(IpAddr::is_unspecified)
+}
+
+fn consensus_signature(msg: &Message) -> String {
+    let mut ips: Vec<String> = extract_answer_ips(msg)
+        .into_iter()
+        .map(|ip| ip.to_string())
+        .collect();
+    ips.sort();
+    ips.dedup();
+    format!("{}:{}", msg.response_code(), ips.join(","))
+}
+
+#[derive(Debug)]
+pub struct UpstreamGroupResource {
+    pub id: String,
+    slots: Arc<Vec<Arc<UpstreamSlot>>>,
+    concurrent: usize,
+    policy: SelectionPolicy,
+    ecs_refresh_secs: u64,
+    respect_client_ecs_privacy: bool,
+    rr_cursor: AtomicU64,
+    egress_epoch: Arc<AtomicU64>,
+    running: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+}
+
+impl UpstreamGroupResource {
+    pub fn build(
+        cfg: &UpstreamGroupConfig,
+        server_cfg: &ServerConfig,
+        global_sem: Arc<Semaphore>,
+        stash: &ReloadStash,
+    ) -> Result<Self> {
+        if cfg.servers.is_empty() {
+            return Err(RigelError::Config(format!(
+                "upstream group '{}' requires at least one server",
+                cfg.id
+            )));
+        }
+        let policy = SelectionPolicy::parse(&cfg.selection)?;
+        let stashed: HashMap<String, DynamicEcsState> = stash
+            .dynamic_ecs
+            .get(&cfg.id)
+            .and_then(|v| serde_json::from_value::<Vec<DynamicEcsState>>(v.clone()).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| (s.server_id.clone(), s))
+            .collect();
+
+        let mut slots = Vec::with_capacity(cfg.servers.len());
+        let mut max_rev = 0u64;
+        for u in &cfg.servers {
+            let transport = Arc::new(UpstreamTransport::build_with_limits(
+                &UpstreamConfig {
+                    id: u.id.clone(),
+                    addr: u.addr.clone(),
+                    dial_addr: u.dial_addr.clone(),
+                    timeout_secs: u.timeout_secs,
+                    so_mark: u.so_mark,
+                    proxy: u.proxy.clone(),
+                    bind_interface: u.bind_interface.clone(),
+                    bind_ip: u.bind_ip.clone(),
+                    max_inflight: u.max_inflight,
+                    idle_timeout_secs: u.idle_timeout_secs,
+                },
+                Some(global_sem.clone()),
+                &server_cfg.bootstrap_dns,
+            )?);
+            let static_ecs = match u.ecs.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => Some(parse_ecs_cidr(raw, u.ecs_v4_prefix, u.ecs_v6_prefix)?),
+                None => None,
+            };
+            let initial_dyn = stashed.get(&u.id).and_then(|st| {
+                let ip: IpAddr = st.active_ip.as_deref()?.parse().ok()?;
+                let prefix = st.active_prefix?;
+                max_rev = max_rev.max(st.revision);
+                Some((ClientSubnet::new(mask_ip(ip, prefix), prefix, 0), st.clone()))
+            });
+            slots.push(Arc::new(UpstreamSlot {
+                spec: u.clone(),
+                transport,
+                static_ecs,
+                dynamic_ecs: RwLock::new(initial_dyn),
+                ewma_us: AtomicU64::new(50_000),
+                consecutive_errs: AtomicU32::new(0),
+                backoff_until_ms: AtomicU64::new(0),
+            }));
+        }
+
+        Ok(Self {
+            id: cfg.id.clone(),
+            slots: Arc::new(slots),
+            concurrent: cfg.concurrent.max(1),
+            policy,
+            ecs_refresh_secs: cfg.ecs_refresh_secs,
+            respect_client_ecs_privacy: cfg.respect_client_ecs_privacy,
+            rr_cursor: AtomicU64::new(0),
+            egress_epoch: Arc::new(AtomicU64::new(max_rev)),
+            running: Arc::new(AtomicBool::new(false)),
+            stop_notify: Arc::new(Notify::new()),
+        })
+    }
+
+    pub fn start_background(&self) {
+        for slot in self.slots.iter() {
+            slot.transport.start_background();
+        }
+        let has_probes = self.slots.iter().any(|s| {
+            s.spec
+                .ecs_probe_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty())
+        });
+        if !has_probes || self.ecs_refresh_secs == 0 {
+            return;
+        }
+        if self.running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let slots = self.slots.clone();
+        let epoch = self.egress_epoch.clone();
+        let running = self.running.clone();
+        let stop = self.stop_notify.clone();
+        let interval = Duration::from_secs(self.ecs_refresh_secs.clamp(30, 86400));
+        tokio::spawn(async move {
+            let Ok(client) = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
+                .use_rustls_tls()
+                .build()
+            else {
+                return;
+            };
+            while running.load(Ordering::Acquire) {
+                for slot in slots.iter() {
+                    if let Some(url) = slot
+                        .spec
+                        .ecs_probe_url
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        Self::probe_single_egress(&client, slot, &epoch, url, false).await;
+                    }
+                }
+                tokio::select! {
+                    _ = stop.notified() => break,
+                    _ = tokio::time::sleep(interval) => {}
+                }
+            }
+        });
+    }
+
+    pub fn stop_background(&self) {
+        self.running.store(false, Ordering::Release);
+        self.stop_notify.notify_waiters();
+        for slot in self.slots.iter() {
+            slot.transport.stop_background();
+        }
+    }
+
+    pub fn metrics_snapshot(&self) -> Vec<UpstreamMetricsSnapshot> {
+        self.slots
+            .iter()
+            .map(|s| s.transport.metrics_snapshot())
+            .collect()
+    }
+
+    pub fn egress_status(&self) -> serde_json::Value {
+        let items: Vec<DynamicEcsState> = self.slots.iter().map(|s| s.ecs_status()).collect();
+        serde_json::json!({
+            "id": self.id,
+            "egress_epoch": self.egress_epoch.load(Ordering::Relaxed),
+            "items": items,
+        })
+    }
+
+    pub fn export_dynamic_ecs(&self) -> serde_json::Value {
+        let items: Vec<DynamicEcsState> = self
+            .slots
+            .iter()
+            .filter_map(|s| {
+                s.dynamic_ecs
+                    .read()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|x| x.1.clone()))
+            })
+            .collect();
+        serde_json::to_value(items).unwrap_or(serde_json::Value::Null)
+    }
+
+    pub fn set_egress_override(
+        &self,
+        server_id: &str,
+        cidr_or_ip: &str,
+    ) -> Result<DynamicEcsState> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|s| s.spec.id == server_id)
+            .ok_or_else(|| RigelError::Config(format!("upstream server '{server_id}' not found")))?;
+        let cs = parse_ecs_cidr(cidr_or_ip, slot.spec.ecs_v4_prefix, slot.spec.ecs_v6_prefix)?;
+        let rev = self.egress_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let state = DynamicEcsState {
+            server_id: slot.spec.id.clone(),
+            static_ecs: slot.spec.ecs.clone(),
+            probe_url: slot.spec.ecs_probe_url.clone(),
+            active_ip: Some(cs.addr().to_string()),
+            active_prefix: Some(cs.source_prefix()),
+            source: "manual".into(),
+            updated_at_unix: unix_now(),
+            revision: rev,
+            last_error: None,
+        };
+        if let Ok(mut guard) = slot.dynamic_ecs.write() {
+            *guard = Some((cs, state.clone()));
+        }
+        Ok(state)
+    }
+
+    pub async fn trigger_egress_refresh(&self) -> serde_json::Value {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .use_rustls_tls()
+            .build()
+            .ok();
+        if let Some(client) = client {
+            for slot in self.slots.iter() {
+                if let Some(url) = slot
+                    .spec
+                    .ecs_probe_url
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    Self::probe_single_egress(&client, slot, &self.egress_epoch, url, true).await;
+                }
+            }
+        }
+        self.egress_status()
+    }
+
+    async fn probe_single_egress(
+        client: &reqwest::Client,
+        slot: &UpstreamSlot,
+        epoch: &AtomicU64,
+        url: &str,
+        allow_overwrite_manual: bool,
+    ) {
+        if !allow_overwrite_manual
+            && let Ok(guard) = slot.dynamic_ecs.read()
+            && guard.as_ref().is_some_and(|(_, st)| st.source == "manual")
+        {
+            return;
+        }
+        let start_rev = epoch.load(Ordering::Acquire);
+        let mut resp = match client.get(url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            _ => return,
+        };
+        let mut body = Vec::with_capacity(64);
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            if body.len() + chunk.len() > MAX_ECS_PROBE_BODY_BYTES {
+                return;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let Ok(ip) = String::from_utf8_lossy(&body).trim().parse::<IpAddr>() else {
+            return;
+        };
+        let prefix = match ip {
+            IpAddr::V4(_) => slot.spec.ecs_v4_prefix.min(32),
+            IpAddr::V6(_) => slot.spec.ecs_v6_prefix.min(128),
+        };
+        let cs = ClientSubnet::new(mask_ip(ip, prefix), prefix, 0);
+        if let Ok(mut guard) = slot.dynamic_ecs.write() {
+            if !allow_overwrite_manual
+                && guard.as_ref().is_some_and(|(_, st)| st.source == "manual")
+            {
+                return;
+            }
+            let existing_rev = guard.as_ref().map(|(_, s)| s.revision).unwrap_or(0);
+            if existing_rev <= start_rev {
+                let new_rev = epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                *guard = Some((
+                    cs,
+                    DynamicEcsState {
+                        server_id: slot.spec.id.clone(),
+                        static_ecs: slot.spec.ecs.clone(),
+                        probe_url: slot.spec.ecs_probe_url.clone(),
+                        active_ip: Some(ip.to_string()),
+                        active_prefix: Some(prefix),
+                        source: "probe".into(),
+                        updated_at_unix: unix_now(),
+                        revision: new_rev,
+                        last_error: None,
+                    },
+                ));
+                info!(server = %slot.spec.id, ip = %ip, prefix, "updated dynamic ECS");
+            }
+        }
+    }
+
+    fn select_slots(&self, count: usize) -> Vec<Arc<UpstreamSlot>> {
+        let total = self.slots.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        let take = count.clamp(1, total);
+        let now_ms = unix_now_ms();
+        let tick = self.rr_cursor.fetch_add(1, Ordering::Relaxed);
+
+        let mut ranked: Vec<(bool, u64, usize)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let backed_off = s.backoff_until_ms.load(Ordering::Acquire) > now_ms;
+                let ewma = s.ewma_us.load(Ordering::Relaxed);
+                (backed_off, ewma, i)
+            })
+            .collect();
+        ranked.sort_by_key(|&(backed_off, ewma, _)| (backed_off, ewma));
+
+        if total > 1 && tick % 20 == 0 {
+            let explore_idx = ((tick / 20) as usize) % total;
+            if let Some(pos) = ranked.iter().position(|x| x.2 == explore_idx) {
+                let item = ranked.remove(pos);
+                ranked.insert(0, item);
+            }
+        }
+        ranked
+            .into_iter()
+            .take(take)
+            .map(|(_, _, idx)| self.slots[idx].clone())
+            .collect()
+    }
+
+    pub async fn query_ctx(&self, ctx: &mut QueryContext) -> Result<()> {
+        let fanout = if ctx.single_upstream_probe {
+            1
+        } else {
+            self.concurrent
+        };
+        let chosen = self.select_slots(fanout);
+        if chosen.is_empty() {
+            return Err(RigelError::Runtime(format!(
+                "upstream group '{}' has no servers",
+                self.id
+            )));
+        }
+
+        let privacy_zero = self.respect_client_ecs_privacy && ecs_privacy_zero(&ctx.request);
+        let question = ctx.first_query().cloned();
+        let race_start = Instant::now();
+
+        let pending_slots = chosen.clone();
+        let mut futs = FuturesUnordered::new();
+        for (idx, slot) in chosen.into_iter().enumerate() {
+            let mut req = ctx.request.clone();
+            if !privacy_zero
+                && let Some(cs) = slot.current_ecs()
+            {
+                set_ecs(&mut req, Some(cs));
+            }
+            futs.push(async move {
+                let start = Instant::now();
+                let res = slot.transport.query(&req).await;
+                let elapsed_us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                (idx, slot, elapsed_us, res)
+            });
+        }
+
+        let mut completed = vec![false; pending_slots.len()];
+        let mut best: Option<(String, u32, Message, ResponseDisposition, bool)> = None;
+        let mut consensus_votes: HashMap<String, (usize, String, u32, Message)> = HashMap::new();
+        let mut last_err: Option<RigelError> = None;
+        let total_launched = pending_slots.len();
+
+        while let Some((idx, slot, elapsed_us, res)) = futs.next().await {
+            completed[idx] = true;
+            let rtt_ms = (elapsed_us / 1000).min(u32::MAX as u64) as u32;
+            match res {
+                Ok(msg) => {
+                    slot.record_success(elapsed_us);
+                    let disp = classify_response(&msg, question.as_ref());
+                    let is_sinkhole = is_unspecified_only_answer(&msg);
+
+                    match self.policy {
+                        SelectionPolicy::Fastest => {
+                            best = Some((slot.spec.id.clone(), rtt_ms, msg, disp, is_sinkhole));
+                            break;
+                        }
+                        SelectionPolicy::PreferPositive | SelectionPolicy::Balanced => {
+                            if disp.is_complete_positive() && !is_sinkhole {
+                                best = Some((slot.spec.id.clone(), rtt_ms, msg, disp, false));
+                                break;
+                            }
+                            let should_replace = match &best {
+                                None => true,
+                                Some((_, _, _, prev_disp, prev_sink)) => {
+                                    (disp.is_complete_positive() && *prev_sink && !is_sinkhole)
+                                        || (disp.is_complete_positive()
+                                            && !prev_disp.is_complete_positive())
+                                        || (disp.negative_kind().is_some()
+                                            && !prev_disp.is_complete_positive()
+                                            && prev_disp.negative_kind().is_none())
+                                }
+                            };
+                            if should_replace {
+                                best = Some((slot.spec.id.clone(), rtt_ms, msg, disp, is_sinkhole));
+                            }
+                        }
+                        SelectionPolicy::Consensus => {
+                            let sig = consensus_signature(&msg);
+                            let entry = consensus_votes.entry(sig).or_insert_with(|| {
+                                (0, slot.spec.id.clone(), rtt_ms, msg.clone())
+                            });
+                            entry.0 += 1;
+                            if rtt_ms < entry.2 {
+                                entry.1 = slot.spec.id.clone();
+                                entry.2 = rtt_ms;
+                                entry.3 = msg.clone();
+                            }
+                            if entry.0 * 2 > total_launched && !is_sinkhole {
+                                best = Some((
+                                    entry.1.clone(),
+                                    entry.2,
+                                    entry.3.clone(),
+                                    disp,
+                                    is_sinkhole,
+                                ));
+                                break;
+                            }
+                            if best.is_none() || (disp.is_complete_positive() && !is_sinkhole) {
+                                best = Some((slot.spec.id.clone(), rtt_ms, msg, disp, is_sinkhole));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    slot.record_failure(e.is_spoof_mismatch());
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        let elapsed_us = race_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        for (idx, done) in completed.into_iter().enumerate() {
+            if !done {
+                pending_slots[idx].record_slow_cancelled(elapsed_us);
+            }
+        }
+
+        if self.policy == SelectionPolicy::Consensus
+            && !consensus_votes.is_empty()
+            && let Some((_, (_, id, rtt_ms, msg))) = consensus_votes
+                .into_iter()
+                .max_by(|a, b| a.1.0.cmp(&b.1.0).then_with(|| b.1.2.cmp(&a.1.2)))
+        {
+            ctx.set_response(msg);
+            ctx.upstream_id = Some(Arc::from(id.as_str()));
+            ctx.upstream_rtt_ms = Some(rtt_ms);
+            return Ok(());
+        }
+
+        if let Some((up_id, rtt_ms, msg, _, _)) = best {
+            ctx.set_response(msg);
+            ctx.upstream_id = Some(Arc::from(up_id.as_str()));
+            ctx.upstream_rtt_ms = Some(rtt_ms);
+            return Ok(());
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            RigelError::Network(format!("all upstreams in group '{}' failed", self.id))
+        }))
+    }
+
+    pub fn collect_metrics(&self, out: &mut String) {
+        use std::fmt::Write;
+        let grp = escape_prom_label(&self.id);
+        for snap in self.metrics_snapshot() {
+            let up = escape_prom_label(&snap.id);
+            let _ = writeln!(
+                out,
+                "rigel_upstream_queries_total{{group=\"{grp}\",upstream=\"{up}\"}} {}",
+                snap.queries
+            );
+            let _ = writeln!(
+                out,
+                "rigel_upstream_errors_total{{group=\"{grp}\",upstream=\"{up}\"}} {}",
+                snap.errors
+            );
+            let _ = writeln!(
+                out,
+                "rigel_upstream_avg_latency_ms{{group=\"{grp}\",upstream=\"{up}\"}} {:.2}",
+                snap.avg_latency_ms
+            );
+        }
+    }
+
+    pub fn status_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id,
+            "concurrent": self.concurrent,
+            "upstreams": self.metrics_snapshot(),
+            "egress": self.egress_status(),
+        })
+    }
+}
+
+/// Race multiple upstream groups and merge positive A/AAAA IP pools within `aggregate_window`.
+pub async fn race_merge_groups(
+    groups: &[Arc<UpstreamGroupResource>],
+    ctx: &mut QueryContext,
+    aggregate_window: Duration,
+    max_ips: usize,
+) -> Result<()> {
+    let question = ctx.first_query().cloned();
+    let qtype = ctx.first_qtype().unwrap_or(RecordType::A);
+    let mut futs = FuturesUnordered::new();
+
+    for grp in groups {
+        let mut sub = ctx.fork_for_subquery(ctx.request.clone());
+        let g = grp.clone();
+        futs.push(async move {
+            let res = g.query_ctx(&mut sub).await;
+            (res, sub)
+        });
+    }
+
+    let mut primary: Option<(Message, QueryContext, ResponseDisposition)> = None;
+    let mut extras: Vec<Message> = Vec::new();
+    let mut last_err: Option<RigelError> = None;
+
+    while let Some((res, sub)) = futs.next().await {
+        match res {
+            Ok(()) => {
+                if let Some(msg) = sub.response.clone() {
+                    let disp = classify_response(&msg, question.as_ref());
+                    let is_sink = is_unspecified_only_answer(&msg);
+                    if disp.is_complete_positive() && !is_sink {
+                        primary = Some((msg, sub, disp));
+                        break;
+                    }
+                    if primary.is_none() {
+                        primary = Some((msg, sub, disp));
+                    }
+                }
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    if let Some((mut base_msg, mut base_sub, disp)) = primary {
+        if disp.is_complete_positive()
+            && !aggregate_window.is_zero()
+            && matches!(qtype, RecordType::A | RecordType::AAAA)
+        {
+            let deadline = tokio::time::Instant::now() + aggregate_window;
+            loop {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(rem, futs.next()).await {
+                    Ok(Some((Ok(()), sub))) => {
+                        if let Some(m) = sub.response
+                            && classify_response(&m, question.as_ref()).is_complete_positive()
+                            && !is_unspecified_only_answer(&m)
+                        {
+                            extras.push(m);
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            if !extras.is_empty() {
+                merge_positive_addresses(&mut base_msg, &extras, qtype, max_ips);
+            }
+        }
+        base_sub.set_response(base_msg);
+        ctx.merge_from_branch(base_sub);
+        return Ok(());
+    }
+
+    Err(last_err.unwrap_or_else(|| RigelError::Network("all race_merge groups failed".into())))
+}
+
+// ============================================================================
+// Per-Query-Node Stateful Health Failover (`ok` / `error` / `degraded`)
+// ============================================================================
+
+const MODE_AUTO: u8 = 0;
+const MODE_FORCE_PRIMARY: u8 = 1;
+const MODE_FORCE_SECONDARY: u8 = 2;
+
+#[derive(Debug)]
+pub struct QueryNodeHealth {
+    pub key: String, // "workflow_id:node_id"
+    pub workflow_id: String,
+    pub node_id: String,
+    pub label: String,
+    groups: Vec<Arc<UpstreamGroupResource>>,
+    failure_threshold: u32,
+    recovery_successes: u32,
+    probe_interval_secs: u64,
+    max_backoff_secs: u64,
+    probe_domain: String,
+    probe_qtype: RecordType,
+    pub timeout: Duration,
+    mode: Arc<AtomicU8>,
+    degraded: Arc<AtomicBool>,
+    consecutive_failures: Arc<AtomicU32>,
+    consecutive_probe_ok: Arc<AtomicU32>,
+    last_transition_unix: Arc<AtomicU64>,
+    last_probe_unix: Arc<AtomicU64>,
+    last_error: Arc<Mutex<Option<String>>>,
+    running: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+}
+
+impl QueryNodeHealth {
+    pub fn build(
+        workflow_id: String,
+        node_id: String,
+        label: String,
+        groups: Vec<Arc<UpstreamGroupResource>>,
+        cfg: &QueryHealthConfig,
+        stash: &ReloadStash,
+    ) -> Self {
+        let key = format!("{workflow_id}:{node_id}");
+        let initial_mode = match stash.failover_modes.get(&key).map(String::as_str) {
+            Some("force_primary") => MODE_FORCE_PRIMARY,
+            Some("force_secondary") => MODE_FORCE_SECONDARY,
+            _ => MODE_AUTO,
+        };
+        let initial_degraded = stash.failover_degraded.get(&key).copied().unwrap_or(false);
+        let probe_qtype = cfg
+            .probe_qtype
+            .to_ascii_uppercase()
+            .parse::<RecordType>()
+            .unwrap_or(RecordType::A);
+
+        Self {
+            key,
+            workflow_id,
+            node_id,
+            label,
+            groups,
+            failure_threshold: cfg.failure_threshold.clamp(1, 50),
+            recovery_successes: cfg.recovery_successes.clamp(1, 20),
+            probe_interval_secs: cfg.probe_interval_secs.clamp(5, 600),
+            max_backoff_secs: cfg.max_backoff_secs.clamp(10, 3600),
+            probe_domain: cfg.probe_domain.clone(),
+            probe_qtype,
+            timeout: Duration::from_millis(cfg.timeout_ms.clamp(200, 30_000)),
+            mode: Arc::new(AtomicU8::new(initial_mode)),
+            degraded: Arc::new(AtomicBool::new(initial_degraded)),
+            consecutive_failures: Arc::new(AtomicU32::new(0)),
+            consecutive_probe_ok: Arc::new(AtomicU32::new(0)),
+            last_transition_unix: Arc::new(AtomicU64::new(0)),
+            last_probe_unix: Arc::new(AtomicU64::new(0)),
+            last_error: Arc::new(Mutex::new(None)),
+            running: Arc::new(AtomicBool::new(false)),
+            stop_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn is_degraded(&self) -> bool {
+        match self.mode.load(Ordering::Acquire) {
+            MODE_FORCE_PRIMARY => false,
+            MODE_FORCE_SECONDARY => true,
+            _ => self.degraded.load(Ordering::Acquire),
+        }
+    }
+
+    pub fn raw_degraded(&self) -> bool {
+        self.degraded.load(Ordering::Acquire)
+    }
+
+    pub fn mode_string(&self) -> String {
+        match self.mode.load(Ordering::Acquire) {
+            MODE_FORCE_PRIMARY => "force_primary".into(),
+            MODE_FORCE_SECONDARY => "force_secondary".into(),
+            _ => "auto".into(),
+        }
+    }
+
+    pub fn set_mode(&self, mode: &str) -> Result<serde_json::Value> {
+        let code = match mode.trim().to_ascii_lowercase().as_str() {
+            "auto" => MODE_AUTO,
+            "force_primary" => MODE_FORCE_PRIMARY,
+            "force_secondary" => MODE_FORCE_SECONDARY,
+            other => {
+                return Err(RigelError::Config(format!(
+                    "failover mode must be auto/force_primary/force_secondary, got '{other}'"
+                )));
+            }
+        };
+        self.mode.store(code, Ordering::Release);
+        self.last_transition_unix.store(unix_now(), Ordering::Relaxed);
+        Ok(self.status_json())
+    }
+
+    pub fn record_success(&self) {
+        self.consecutive_failures.store(0, Ordering::Relaxed);
+    }
+
+    pub fn record_failure(&self, reason: String) {
+        if let Ok(mut g) = self.last_error.lock() {
+            *g = Some(reason);
+        }
+        let fails = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
+        self.consecutive_probe_ok.store(0, Ordering::Relaxed);
+        if fails >= self.failure_threshold && !self.degraded.swap(true, Ordering::AcqRel) {
+            self.last_transition_unix.store(unix_now(), Ordering::Relaxed);
+            warn!(node = %self.key, fails, "query node entered degraded failover state");
+        }
+    }
+
+    pub fn start_background(&self) {
+        if self.running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let key = self.key.clone();
+        let groups = self.groups.clone();
+        let domain = self.probe_domain.clone();
+        let qtype = self.probe_qtype;
+        let timeout = self.timeout;
+        let base_secs = self.probe_interval_secs;
+        let max_secs = self.max_backoff_secs.max(base_secs);
+        let recovery_needed = self.recovery_successes;
+        let degraded = self.degraded.clone();
+        let fails = self.consecutive_failures.clone();
+        let probe_ok = self.consecutive_probe_ok.clone();
+        let last_trans = self.last_transition_unix.clone();
+        let last_probe = self.last_probe_unix.clone();
+        let last_err = self.last_error.clone();
+        let running = self.running.clone();
+        let stop = self.stop_notify.clone();
+
+        tokio::spawn(async move {
+            let mut backoff_secs = base_secs;
+            while running.load(Ordering::Acquire) {
+                let wait = if degraded.load(Ordering::Acquire) {
+                    Duration::from_secs(backoff_secs)
+                } else {
+                    Duration::from_secs(base_secs)
+                };
+                tokio::select! {
+                    _ = stop.notified() => break,
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                if !running.load(Ordering::Acquire) {
+                    break;
+                }
+                if !degraded.load(Ordering::Acquire) {
+                    backoff_secs = base_secs;
+                    continue;
+                }
+                last_probe.store(unix_now(), Ordering::Relaxed);
+                let mut req = Message::new();
+                req.set_id(0xBEEF);
+                req.set_recursion_desired(true);
+                if let Ok(fqdn) = parse_fqdn(&domain) {
+                    req.add_query(Query::query(fqdn, qtype));
+                } else {
+                    continue;
+                }
+                let mut ctx = QueryContext::new(
+                    IngressMeta::simple(
+                        "health_probe",
+                        SocketAddr::from(([127, 0, 0, 1], 0)),
+                        Protocol::Udp,
+                    ),
+                    req,
+                );
+                ctx.bypass_cache = true;
+                ctx.single_upstream_probe = true;
+
+                let probe_res = if let Some(first) = groups.first() {
+                    match tokio::time::timeout(timeout, first.query_ctx(&mut ctx)).await {
+                        Ok(Ok(())) => match ctx.response.as_ref() {
+                            Some(r)
+                                if !matches!(
+                                    r.response_code(),
+                                    ResponseCode::ServFail | ResponseCode::Refused
+                                ) =>
+                            {
+                                Ok(())
+                            }
+                            Some(r) => Err(format!("probe returned {}", r.response_code())),
+                            None => Err("probe returned empty response".into()),
+                        },
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => Err("probe timed out".into()),
+                    }
+                } else {
+                    Err("no upstream group".into())
+                };
+
+                match probe_res {
+                    Ok(()) => {
+                        backoff_secs = base_secs;
+                        let ok_n = probe_ok.fetch_add(1, Ordering::AcqRel) + 1;
+                        if ok_n >= recovery_needed {
+                            degraded.store(false, Ordering::Release);
+                            fails.store(0, Ordering::Relaxed);
+                            probe_ok.store(0, Ordering::Relaxed);
+                            last_trans.store(unix_now(), Ordering::Relaxed);
+                            if let Ok(mut g) = last_err.lock() {
+                                *g = None;
+                            }
+                            info!(node = %key, "query node primary health recovered");
+                        }
+                    }
+                    Err(e) => {
+                        probe_ok.store(0, Ordering::Relaxed);
+                        if let Ok(mut g) = last_err.lock() {
+                            *g = Some(e);
+                        }
+                        backoff_secs = (backoff_secs.saturating_mul(2)).min(max_secs);
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn stop_background(&self) {
+        self.running.store(false, Ordering::Release);
+        self.stop_notify.notify_waiters();
+    }
+
+    pub fn status_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "key": self.key,
+            "workflow_id": self.workflow_id,
+            "node_id": self.node_id,
+            "label": self.label,
+            "mode": self.mode_string(),
+            "degraded": self.is_degraded(),
+            "auto_degraded": self.degraded.load(Ordering::Acquire),
+            "consecutive_failures": self.consecutive_failures.load(Ordering::Relaxed),
+            "failure_threshold": self.failure_threshold,
+            "consecutive_probe_ok": self.consecutive_probe_ok.load(Ordering::Relaxed),
+            "recovery_successes": self.recovery_successes,
+            "last_transition_unix": self.last_transition_unix.load(Ordering::Relaxed),
+            "last_probe_unix": self.last_probe_unix.load(Ordering::Relaxed),
+            "last_error": self.last_error.lock().ok().and_then(|g| g.clone()),
+        })
+    }
+
+    pub fn collect_metrics(&self, out: &mut String) {
+        use std::fmt::Write;
+        let _ = writeln!(
+            out,
+            "rigel_failover_degraded{{node=\"{}\"}} {}",
+            escape_prom_label(&self.key),
+            if self.is_degraded() { 1 } else { 0 }
+        );
+    }
+}

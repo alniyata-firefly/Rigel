@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bytes::Buf;
 use dashmap::DashMap;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto as hyper_auto;
@@ -31,15 +32,13 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
-use crate::tls::load_server_tls_config;
+use crate::tls::{ReloadableServerTls, load_server_tls_config};
 
-const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const TCP_MAX_CONN_LIFETIME: Duration = Duration::from_secs(300);
 const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_MAX_CONNS: usize = 1024;
 const DEFAULT_MAX_CONNS_PER_IP: usize = 64;
 const MAX_TCP_QUERIES_PER_CONN: usize = 4096;
-const MAX_TCP_PIPELINE_INFLIGHT: usize = 32;
 const MAX_TLS_CONCURRENT_HANDSHAKES: usize = 64;
 const DOQ_PROTOCOL_ERROR: u32 = 0x2;
 
@@ -47,6 +46,8 @@ struct RunningListener {
     config: ListenerConfig,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
+    tls_holder: Option<Arc<ReloadableServerTls>>,
+    quic_endpoints: Vec<(quinn::Endpoint, Arc<ReloadableServerTls>)>,
 }
 
 /// Staged listener synchronization result from Phase 1 of 2-phase hot reload.
@@ -57,7 +58,6 @@ pub struct PreparedListenerSync {
     to_rebind: Vec<ListenerConfig>,
 }
 
-/// Per-IP concurrent connection tracker with RAII release.
 #[derive(Debug, Default)]
 struct PerIpLimiter {
     counts: DashMap<IpAddr, AtomicUsize>,
@@ -80,12 +80,7 @@ impl PerIpLimiter {
             if cur >= self.max_per_ip {
                 return None;
             }
-            match entry.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
+            match entry.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
                 Ok(_) => {
                     return Some(PerIpGuard {
                         limiter: self.clone(),
@@ -132,32 +127,49 @@ impl ListenerHost {
         }
     }
 
-    /// Phase 1: validate every desired listener (addresses, TLS cert/key files, trusted proxies)
-    /// and pre-bind listeners on new addresses without disturbing existing active sockets.
+    /// Hot-reload TLS certificates for all DoT / DoH / DoH3 / DoQ listeners without disconnecting clients.
+    pub async fn reload_tls_certs(&self) {
+        let guard = self.running.lock().await;
+        for (id, item) in guard.iter() {
+            if let Some(holder) = &item.tls_holder {
+                match holder.reload() {
+                    Ok(()) => info!(listener = %id, "reloaded TLS certificate without disconnect"),
+                    Err(e) => warn!(listener = %id, error = %e, "failed to reload TLS certificate"),
+                }
+            }
+            for (ep, holder) in &item.quic_endpoints {
+                if let Ok(()) = holder.reload()
+                    && let Ok(qcfg) = build_quic_server_config(holder.current())
+                {
+                    ep.set_server_config(Some(qcfg));
+                    info!(listener = %id, "reloaded QUIC/DoH3/DoQ TLS certificate without disconnect");
+                }
+            }
+        }
+    }
+
     pub async fn prepare_sync(&self, desired: &[ListenerConfig]) -> Result<PreparedListenerSync> {
-        // Validate every desired listener spec up front before touching anything.
         for cfg in desired {
             validate_listener_spec(cfg)?;
         }
 
         let guard = self.running.lock().await;
         let desired_map: HashMap<&str, &ListenerConfig> =
-            desired.iter().map(|l| (l.tag.as_str(), l)).collect();
+            desired.iter().map(|l| (l.id.as_str(), l)).collect();
 
         let to_stop: Vec<String> = guard
             .iter()
-            .filter(|(tag, r)| {
+            .filter(|(id, r)| {
                 desired_map
-                    .get(tag.as_str())
+                    .get(id.as_str())
                     .is_none_or(|cfg| *cfg != &r.config)
             })
-            .map(|(tag, _)| tag.clone())
+            .map(|(id, _)| id.clone())
             .collect();
 
-        // Determine which currently bound `(protocol, listen)` tuples will be freed by `to_stop`.
         let stopping_binds: std::collections::HashSet<(Protocol, String)> = to_stop
             .iter()
-            .filter_map(|tag| guard.get(tag))
+            .filter_map(|id| guard.get(id))
             .map(|r| (r.config.protocol, r.config.listen.clone()))
             .collect();
 
@@ -165,19 +177,17 @@ impl ListenerHost {
         let mut to_rebind = Vec::new();
 
         for cfg in desired {
-            if let Some(existing) = guard.get(&cfg.tag)
+            if let Some(existing) = guard.get(&cfg.id)
                 && &existing.config == cfg
             {
                 continue;
             }
             if stopping_binds.contains(&(cfg.protocol, cfg.listen.clone())) {
-                // Shares socket address with an old listener being replaced: rebind right after stop.
                 to_rebind.push(cfg.clone());
             } else {
-                // Brand new bind address: pre-bind now so port conflicts fail BEFORE reload commits!
                 match spawn_listener(cfg.clone(), self.runtime.clone()).await {
                     Ok(started) => {
-                        prebound.insert(cfg.tag.clone(), started);
+                        prebound.insert(cfg.id.clone(), started);
                     }
                     Err(err) => {
                         for (_, item) in prebound {
@@ -197,38 +207,36 @@ impl ListenerHost {
         })
     }
 
-    /// Phase 2 (commit): stop removed/changed listeners, activate prebound ones, and bind replacements.
     pub async fn commit_sync(&self, mut prepared: PreparedListenerSync) -> Result<()> {
         let mut guard = self.running.lock().await;
         let mut stopped_old = Vec::new();
 
-        for tag in &prepared.to_stop {
-            if let Some(old) = guard.remove(tag) {
+        for id in &prepared.to_stop {
+            if let Some(old) = guard.remove(id) {
                 let old_cfg = old.config.clone();
                 stop_running_listener(old).await;
-                info!(listener = %tag, "stopped DNS listener");
+                info!(listener = %id, "stopped DNS listener");
                 stopped_old.push(old_cfg);
             }
         }
 
-        for (tag, started) in prepared.prebound.drain() {
-            guard.insert(tag, started);
+        for (id, started) in prepared.prebound.drain() {
+            guard.insert(id, started);
         }
 
         for cfg in prepared.to_rebind {
             match spawn_listener(cfg.clone(), self.runtime.clone()).await {
                 Ok(started) => {
-                    guard.insert(cfg.tag.clone(), started);
+                    guard.insert(cfg.id.clone(), started);
                 }
                 Err(err) => {
-                    warn!(listener = %cfg.tag, error = %err, "failed to rebind listener; attempting rollback");
-                    // Best-effort restore previously stopped listeners that are not already running.
+                    warn!(listener = %cfg.id, error = %err, "failed to rebind listener; attempting rollback");
                     for old_cfg in stopped_old {
-                        if !guard.contains_key(&old_cfg.tag)
+                        if !guard.contains_key(&old_cfg.id)
                             && let Ok(restored) =
                                 spawn_listener(old_cfg.clone(), self.runtime.clone()).await
                         {
-                            guard.insert(old_cfg.tag, restored);
+                            guard.insert(old_cfg.id, restored);
                         }
                     }
                     return Err(err);
@@ -240,14 +248,12 @@ impl ListenerHost {
         Ok(())
     }
 
-    /// Phase 2 (abort): stop any prebound sockets from Phase 1 without touching live listeners.
     pub async fn abort_sync(&self, prepared: PreparedListenerSync) {
         for (_, item) in prepared.prebound {
             stop_running_listener(item).await;
         }
     }
 
-    /// Single-step sync (used at startup and simple SIGHUP reloads).
     pub async fn sync(&self, desired: &[ListenerConfig]) -> Result<()> {
         let prepared = self.prepare_sync(desired).await?;
         self.commit_sync(prepared).await
@@ -256,15 +262,15 @@ impl ListenerHost {
     pub async fn snapshots(&self) -> Vec<ListenerConfig> {
         let guard = self.running.lock().await;
         let mut items: Vec<ListenerConfig> = guard.values().map(|r| r.config.clone()).collect();
-        items.sort_by(|a, b| a.tag.cmp(&b.tag));
+        items.sort_by(|a, b| a.id.cmp(&b.id));
         items
     }
 
     pub async fn stop_all(&self) {
         let mut guard = self.running.lock().await;
-        for (tag, item) in guard.drain() {
+        for (id, item) in guard.drain() {
             stop_running_listener(item).await;
-            info!(listener = %tag, "stopped DNS listener");
+            info!(listener = %id, "stopped DNS listener");
         }
     }
 }
@@ -276,38 +282,61 @@ async fn stop_running_listener(item: RunningListener) {
     }
 }
 
+fn build_quic_server_config(tls_cfg: Arc<rustls::ServerConfig>) -> Result<quinn::ServerConfig> {
+    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg)
+        .map_err(|e| RigelError::Config(format!("QUIC TLS config error: {e}")))?;
+    let mut transport_cfg = quinn::TransportConfig::default();
+    transport_cfg.max_concurrent_uni_streams(4u32.into());
+    transport_cfg.max_concurrent_bidi_streams(64u32.into());
+    if let Ok(idle) = Duration::from_secs(30).try_into() {
+        transport_cfg.max_idle_timeout(Some(idle));
+    }
+    let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+    server_cfg.transport_config(Arc::new(transport_cfg));
+    Ok(server_cfg)
+}
+
 fn validate_listener_spec(cfg: &ListenerConfig) -> Result<()> {
     let _ = parse_listen_addrs(&cfg.listen)?;
     if !cfg.trusted_proxies.is_empty() {
         let _ = IpPrefixTable::parse_strs(&cfg.trusted_proxies)
-            .map_err(|e| RigelError::Config(format!("listener '{}' trusted_proxies: {e}", cfg.tag)))?;
+            .map_err(|e| RigelError::Config(format!("listener '{}' trusted_proxies: {e}", cfg.id)))?;
     }
     match cfg.protocol {
         Protocol::Dot => {
             let cert = cfg.tls_cert.as_deref().ok_or_else(|| {
-                RigelError::Config(format!("DoT listener '{}' requires tls_cert", cfg.tag))
+                RigelError::Config(format!("DoT listener '{}' requires tls_cert", cfg.id))
             })?;
             let key = cfg.tls_key.as_deref().ok_or_else(|| {
-                RigelError::Config(format!("DoT listener '{}' requires tls_key", cfg.tag))
+                RigelError::Config(format!("DoT listener '{}' requires tls_key", cfg.id))
             })?;
             let _ = load_server_tls_config(cert, key, vec![b"dot".to_vec()])?;
         }
         Protocol::Doq => {
             let cert = cfg.tls_cert.as_deref().ok_or_else(|| {
-                RigelError::Config(format!("DoQ listener '{}' requires tls_cert", cfg.tag))
+                RigelError::Config(format!("DoQ listener '{}' requires tls_cert", cfg.id))
             })?;
             let key = cfg.tls_key.as_deref().ok_or_else(|| {
-                RigelError::Config(format!("DoQ listener '{}' requires tls_key", cfg.tag))
+                RigelError::Config(format!("DoQ listener '{}' requires tls_key", cfg.id))
             })?;
             let tls_cfg = load_server_tls_config(cert, key, vec![b"doq".to_vec()])?;
-            let _ = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg)
-                .map_err(|e| RigelError::Config(format!("DoQ TLS config error: {e}")))?;
+            let _ = build_quic_server_config(tls_cfg)?;
+        }
+        Protocol::Doh3 => {
+            let cert = cfg.tls_cert.as_deref().ok_or_else(|| {
+                RigelError::Config(format!("DoH3 listener '{}' requires tls_cert", cfg.id))
+            })?;
+            let key = cfg.tls_key.as_deref().ok_or_else(|| {
+                RigelError::Config(format!("DoH3 listener '{}' requires tls_key", cfg.id))
+            })?;
+            let tls_cfg = load_server_tls_config(cert, key, vec![b"h3".to_vec()])?;
+            let _ = build_quic_server_config(tls_cfg)?;
         }
         Protocol::Doh => {
             if cfg.tls_cert.is_some() != cfg.tls_key.is_some() {
                 return Err(RigelError::Config(format!(
                     "DoH listener '{}' must specify both tls_cert and tls_key or neither",
-                    cfg.tag
+                    cfg.id
                 )));
             }
             if let (Some(cert), Some(key)) = (cfg.tls_cert.as_deref(), cfg.tls_key.as_deref()) {
@@ -327,8 +356,6 @@ pub fn parse_listen_addr(raw: &str) -> Result<SocketAddr> {
         .ok_or_else(|| RigelError::Config(format!("invalid listen address '{raw}'")))
 }
 
-/// Expand `:port` into independent IPv4 (`0.0.0.0:port`) and IPv6 (`[::]:port`) sockets
-/// so `IPV6_V6ONLY=1` never silently blocks IPv4 traffic.
 pub fn parse_listen_addrs(raw: &str) -> Result<(Vec<SocketAddr>, bool)> {
     let trimmed = raw.trim();
     if let Some(port) = trimmed.strip_prefix(':') {
@@ -379,12 +406,8 @@ fn bind_udp(addr: SocketAddr, reuse_port: bool, enable_pktinfo: bool) -> std::io
     #[cfg(not(unix))]
     let _ = reuse_port;
 
-    if let Err(e) = sock.set_recv_buffer_size(2 * 1024 * 1024) {
-        warn!(%addr, error = %e, "failed to set UDP SO_RCVBUF=2MiB");
-    }
-    if let Err(e) = sock.set_send_buffer_size(2 * 1024 * 1024) {
-        warn!(%addr, error = %e, "failed to set UDP SO_SNDBUF=2MiB");
-    }
+    let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
     if addr.is_ipv6() {
         sock.set_only_v6(true)?;
     }
@@ -416,16 +439,13 @@ fn configure_linux_udp_socket(sock: &Socket, is_v6: bool, enable_pktinfo: bool) 
             );
             if enable_pktinfo {
                 let on: libc::c_int = 1;
-                if libc::setsockopt(
+                let _ = libc::setsockopt(
                     fd,
                     libc::IPPROTO_IPV6,
                     libc::IPV6_RECVPKTINFO,
                     (&on as *const libc::c_int).cast(),
                     std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                ) != 0
-                {
-                    warn!("failed to enable IPV6_RECVPKTINFO on wildcard UDP socket");
-                }
+                );
             }
         } else {
             let omit: libc::c_int = libc::IP_PMTUDISC_OMIT;
@@ -438,16 +458,13 @@ fn configure_linux_udp_socket(sock: &Socket, is_v6: bool, enable_pktinfo: bool) 
             );
             if enable_pktinfo {
                 let on: libc::c_int = 1;
-                if libc::setsockopt(
+                let _ = libc::setsockopt(
                     fd,
                     libc::IPPROTO_IP,
                     libc::IP_PKTINFO,
                     (&on as *const libc::c_int).cast(),
                     std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                ) != 0
-                {
-                    warn!("failed to enable IP_PKTINFO on wildcard UDP socket");
-                }
+                );
             }
         }
     }
@@ -471,6 +488,42 @@ fn bind_tcp(addr: SocketAddr) -> std::io::Result<TcpListener> {
     TcpListener::from_std(std_listener)
 }
 
+fn spawn_tls_mtime_watcher(
+    listener_id: String,
+    holder: Arc<ReloadableServerTls>,
+    quic_endpoint: Option<quinn::Endpoint>,
+    mut shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let interval = Duration::from_secs(30);
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(interval) => {
+                    match holder.reload_if_changed() {
+                        Ok(true) => {
+                            if let Some(ep) = &quic_endpoint
+                                && let Ok(qcfg) = build_quic_server_config(holder.current())
+                            {
+                                ep.set_server_config(Some(qcfg));
+                            }
+                            info!(listener = %listener_id, "auto-reloaded updated TLS certificate on disk");
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            warn!(listener = %listener_id, error = %e, "auto TLS cert reload failed; keeping active cert");
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
 async fn spawn_listener(
     cfg: ListenerConfig,
     runtime: Arc<RuntimeManager>,
@@ -478,13 +531,25 @@ async fn spawn_listener(
     let (addrs, is_wildcard_port) = parse_listen_addrs(&cfg.listen)?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut tasks = Vec::new();
+    let mut tls_holder: Option<Arc<ReloadableServerTls>> = None;
+    let mut quic_endpoints: Vec<(quinn::Endpoint, Arc<ReloadableServerTls>)> = Vec::new();
 
-    let max_inflight = runtime.current().config.server.max_inflight_queries.max(64);
+    let server_cfg = runtime.current().config.server.clone();
+    let max_inflight = server_cfg.max_inflight_queries.max(64);
     let max_conns = cfg.max_conns.unwrap_or(DEFAULT_MAX_CONNS).max(16);
     let max_conns_per_ip = cfg
         .max_conns_per_ip
         .unwrap_or(DEFAULT_MAX_CONNS_PER_IP)
         .max(2);
+    let tcp_idle = Duration::from_secs(
+        cfg.tcp_idle_timeout_secs
+            .unwrap_or(server_cfg.tcp_idle_timeout_secs)
+            .clamp(5, 300),
+    );
+    let tcp_pipeline = cfg
+        .max_tcp_pipeline_inflight
+        .unwrap_or(server_cfg.max_tcp_pipeline_inflight)
+        .clamp(4, 256);
 
     match cfg.protocol {
         Protocol::Udp => {
@@ -511,43 +576,23 @@ async fn spawn_listener(
                                 && worker_idx == 0
                                 && is_ipv6_unsupported_io(&e) =>
                         {
-                            warn!(
-                                tag = %cfg.tag,
-                                %addr,
-                                error = %e,
-                                "IPv6 unavailable while expanding wildcard port; continuing with IPv4 only"
-                            );
+                            warn!(listener = %cfg.id, %addr, error = %e, "IPv6 unavailable; continuing IPv4 only");
                             break;
                         }
                         Err(e) if worker_idx > 0 => {
-                            warn!(
-                                tag = %cfg.tag,
-                                %addr,
-                                worker = worker_idx,
-                                error = %e,
-                                "additional SO_REUSEPORT UDP worker bind failed; using active workers"
-                            );
+                            warn!(listener = %cfg.id, %addr, worker = worker_idx, error = %e, "additional UDP worker bind failed");
                             break;
                         }
                         Err(e) => {
                             let _ = shutdown_tx.send(true);
-                            return Err(RigelError::Network(format!(
-                                "UDP bind {addr} failed: {e}"
-                            )));
+                            return Err(RigelError::Network(format!("UDP bind {addr} failed: {e}")));
                         }
                     }
                 }
                 for (w_idx, socket) in bound_sockets.into_iter().enumerate() {
                     let local_addr = socket.local_addr().unwrap_or(addr);
                     if w_idx == 0 {
-                        info!(
-                            tag = %cfg.tag,
-                            listen = %local_addr,
-                            entry = %cfg.entry,
-                            workers,
-                            pktinfo = enable_pktinfo,
-                            "UDP listener active"
-                        );
+                        info!(id = %cfg.id, listen = %local_addr, workflow = %cfg.workflow, workers, "UDP listener active");
                     }
                     tasks.push(tokio::spawn(run_udp_loop(
                         socket,
@@ -562,15 +607,26 @@ async fn spawn_listener(
             }
         }
         Protocol::Tcp | Protocol::Dot => {
-            let acceptor = if cfg.protocol == Protocol::Dot {
+            let holder = if cfg.protocol == Protocol::Dot {
                 let cert = cfg.tls_cert.as_deref().ok_or_else(|| {
-                    RigelError::Config(format!("DoT listener '{}' requires tls_cert", cfg.tag))
+                    RigelError::Config(format!("DoT listener '{}' requires tls_cert", cfg.id))
                 })?;
                 let key = cfg.tls_key.as_deref().ok_or_else(|| {
-                    RigelError::Config(format!("DoT listener '{}' requires tls_key", cfg.tag))
+                    RigelError::Config(format!("DoT listener '{}' requires tls_key", cfg.id))
                 })?;
-                let tls_cfg = load_server_tls_config(cert, key, vec![b"dot".to_vec()])?;
-                Some(Arc::new(TlsAcceptor::from(tls_cfg)))
+                let h = Arc::new(ReloadableServerTls::load(
+                    cert.to_string(),
+                    key.to_string(),
+                    vec![b"dot".to_vec()],
+                )?);
+                tasks.push(spawn_tls_mtime_watcher(
+                    cfg.id.clone(),
+                    h.clone(),
+                    None,
+                    shutdown_rx.clone(),
+                ));
+                tls_holder = Some(h.clone());
+                Some(h)
             } else {
                 None
             };
@@ -581,15 +637,8 @@ async fn spawn_listener(
             for addr in addrs {
                 let listener = match bind_tcp(addr) {
                     Ok(l) => l,
-                    Err(e)
-                        if is_wildcard_port && addr.is_ipv6() && is_ipv6_unsupported_io(&e) =>
-                    {
-                        warn!(
-                            tag = %cfg.tag,
-                            %addr,
-                            error = %e,
-                            "IPv6 unavailable while expanding wildcard port; continuing with IPv4 only"
-                        );
+                    Err(e) if is_wildcard_port && addr.is_ipv6() && is_ipv6_unsupported_io(&e) => {
+                        warn!(listener = %cfg.id, %addr, error = %e, "IPv6 unavailable; continuing IPv4 only");
                         continue;
                     }
                     Err(e) => {
@@ -598,39 +647,45 @@ async fn spawn_listener(
                     }
                 };
                 let local_addr = listener.local_addr().unwrap_or(addr);
-                info!(
-                    tag = %cfg.tag,
-                    protocol = %cfg.protocol.as_str(),
-                    listen = %local_addr,
-                    entry = %cfg.entry,
-                    "TCP/DoT listener active"
-                );
+                info!(id = %cfg.id, protocol = %cfg.protocol.as_str(), listen = %local_addr, workflow = %cfg.workflow, "TCP/DoT listener active");
                 tasks.push(tokio::spawn(run_tcp_loop(
                     listener,
                     local_addr,
-                    acceptor.clone(),
+                    holder.clone(),
                     cfg.clone(),
                     runtime.clone(),
                     conn_limit.clone(),
                     per_ip.clone(),
                     tls_sem.clone(),
+                    tcp_idle,
+                    tcp_pipeline,
                     shutdown_rx.clone(),
                 )));
             }
         }
         Protocol::Doh => {
-            let acceptor = if let (Some(cert), Some(key)) =
+            let holder = if let (Some(cert), Some(key)) =
                 (cfg.tls_cert.as_deref(), cfg.tls_key.as_deref())
             {
-                let tls_cfg =
-                    load_server_tls_config(cert, key, vec![b"h2".to_vec(), b"http/1.1".to_vec()])?;
-                Some(Arc::new(TlsAcceptor::from(tls_cfg)))
+                let h = Arc::new(ReloadableServerTls::load(
+                    cert.to_string(),
+                    key.to_string(),
+                    vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+                )?);
+                tasks.push(spawn_tls_mtime_watcher(
+                    cfg.id.clone(),
+                    h.clone(),
+                    None,
+                    shutdown_rx.clone(),
+                ));
+                tls_holder = Some(h.clone());
+                Some(h)
             } else {
                 None
             };
             let trusted_proxies = Arc::new(
                 IpPrefixTable::parse_strs(&cfg.trusted_proxies).map_err(|e| {
-                    RigelError::Config(format!("listener '{}' trusted_proxies: {e}", cfg.tag))
+                    RigelError::Config(format!("listener '{}' trusted_proxies: {e}", cfg.id))
                 })?,
             );
             let conn_limit = Arc::new(Semaphore::new(max_conns));
@@ -640,15 +695,8 @@ async fn spawn_listener(
             for addr in addrs {
                 let listener = match bind_tcp(addr) {
                     Ok(l) => l,
-                    Err(e)
-                        if is_wildcard_port && addr.is_ipv6() && is_ipv6_unsupported_io(&e) =>
-                    {
-                        warn!(
-                            tag = %cfg.tag,
-                            %addr,
-                            error = %e,
-                            "IPv6 unavailable while expanding wildcard port; continuing with IPv4 only"
-                        );
+                    Err(e) if is_wildcard_port && addr.is_ipv6() && is_ipv6_unsupported_io(&e) => {
+                        warn!(listener = %cfg.id, %addr, error = %e, "IPv6 unavailable; continuing IPv4 only");
                         continue;
                     }
                     Err(e) => {
@@ -657,17 +705,11 @@ async fn spawn_listener(
                     }
                 };
                 let local_addr = listener.local_addr().unwrap_or(addr);
-                info!(
-                    tag = %cfg.tag,
-                    listen = %local_addr,
-                    tls = acceptor.is_some(),
-                    entry = %cfg.entry,
-                    "DoH listener active"
-                );
+                info!(id = %cfg.id, listen = %local_addr, tls = holder.is_some(), workflow = %cfg.workflow, "DoH listener active");
                 tasks.push(tokio::spawn(run_doh_loop(
                     listener,
                     local_addr,
-                    acceptor.clone(),
+                    holder.clone(),
                     trusted_proxies.clone(),
                     cfg.clone(),
                     runtime.clone(),
@@ -678,69 +720,80 @@ async fn spawn_listener(
                 )));
             }
         }
-        Protocol::Doq => {
+        Protocol::Doq | Protocol::Doh3 => {
+            let is_h3 = cfg.protocol == Protocol::Doh3;
+            let alpn = if is_h3 {
+                vec![b"h3".to_vec()]
+            } else {
+                vec![b"doq".to_vec()]
+            };
             let cert = cfg.tls_cert.as_deref().ok_or_else(|| {
-                RigelError::Config(format!("DoQ listener '{}' requires tls_cert", cfg.tag))
+                RigelError::Config(format!("{} listener '{}' requires tls_cert", cfg.protocol.as_str(), cfg.id))
             })?;
             let key = cfg.tls_key.as_deref().ok_or_else(|| {
-                RigelError::Config(format!("DoQ listener '{}' requires tls_key", cfg.tag))
+                RigelError::Config(format!("{} listener '{}' requires tls_key", cfg.protocol.as_str(), cfg.id))
             })?;
-            let tls_cfg = load_server_tls_config(cert, key, vec![b"doq".to_vec()])?;
-            let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg)
-                .map_err(|e| RigelError::Config(format!("DoQ TLS config error: {e}")))?;
-
-            let mut transport_cfg = quinn::TransportConfig::default();
-            transport_cfg.max_concurrent_uni_streams(0u32.into());
-            transport_cfg.max_concurrent_bidi_streams(64u32.into());
-            if let Ok(idle) = Duration::from_secs(30).try_into() {
-                transport_cfg.max_idle_timeout(Some(idle));
-            }
-            let transport_cfg = Arc::new(transport_cfg);
-
-            let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
-            server_cfg.transport_config(transport_cfg);
-
+            let holder = Arc::new(ReloadableServerTls::load(
+                cert.to_string(),
+                key.to_string(),
+                alpn,
+            )?);
+            let quic_server_cfg = build_quic_server_config(holder.current())?;
             let conn_limit = Arc::new(Semaphore::new(max_conns));
             let per_ip = PerIpLimiter::new(max_conns_per_ip);
 
             for addr in addrs {
                 let udp = match bind_udp(addr, false, false) {
                     Ok(s) => s,
-                    Err(e)
-                        if is_wildcard_port && addr.is_ipv6() && is_ipv6_unsupported_io(&e) =>
-                    {
-                        warn!(
-                            tag = %cfg.tag,
-                            %addr,
-                            error = %e,
-                            "IPv6 unavailable while expanding wildcard port; continuing with IPv4 only"
-                        );
+                    Err(e) if is_wildcard_port && addr.is_ipv6() && is_ipv6_unsupported_io(&e) => {
+                        warn!(listener = %cfg.id, %addr, error = %e, "IPv6 unavailable; continuing IPv4 only");
                         continue;
                     }
                     Err(e) => {
                         let _ = shutdown_tx.send(true);
-                        return Err(RigelError::Network(format!("DoQ bind {addr} failed: {e}")));
+                        return Err(RigelError::Network(format!("QUIC bind {addr} failed: {e}")));
                     }
                 };
                 let std_udp = udp.into_std()?;
                 let endpoint = quinn::Endpoint::new(
                     quinn::EndpointConfig::default(),
-                    Some(server_cfg.clone()),
+                    Some(quic_server_cfg.clone()),
                     std_udp,
                     Arc::new(quinn::TokioRuntime),
                 )
-                .map_err(|e| RigelError::Network(format!("DoQ endpoint failed: {e}")))?;
+                .map_err(|e| RigelError::Network(format!("QUIC endpoint failed: {e}")))?;
                 let local_addr = endpoint.local_addr().unwrap_or(addr);
-                info!(tag = %cfg.tag, listen = %local_addr, entry = %cfg.entry, "DoQ listener active");
-                tasks.push(tokio::spawn(run_doq_loop(
-                    endpoint,
-                    local_addr,
-                    cfg.clone(),
-                    runtime.clone(),
-                    conn_limit.clone(),
-                    per_ip.clone(),
+                quic_endpoints.push((endpoint.clone(), holder.clone()));
+                tasks.push(spawn_tls_mtime_watcher(
+                    cfg.id.clone(),
+                    holder.clone(),
+                    Some(endpoint.clone()),
                     shutdown_rx.clone(),
-                )));
+                ));
+                if is_h3 {
+                    info!(id = %cfg.id, listen = %local_addr, workflow = %cfg.workflow, "DoH3 listener active");
+                    tasks.push(tokio::spawn(run_doh3_loop(
+                        endpoint,
+                        local_addr,
+                        cfg.clone(),
+                        runtime.clone(),
+                        conn_limit.clone(),
+                        per_ip.clone(),
+                        shutdown_rx.clone(),
+                    )));
+                } else {
+                    info!(id = %cfg.id, listen = %local_addr, workflow = %cfg.workflow, "DoQ listener active");
+                    tasks.push(tokio::spawn(run_doq_loop(
+                        endpoint,
+                        local_addr,
+                        cfg.clone(),
+                        runtime.clone(),
+                        conn_limit.clone(),
+                        per_ip.clone(),
+                        tcp_idle,
+                        shutdown_rx.clone(),
+                    )));
+                }
             }
         }
     }
@@ -748,7 +801,7 @@ async fn spawn_listener(
     if tasks.is_empty() {
         return Err(RigelError::Network(format!(
             "listener '{}' failed to bind any address for '{}'",
-            cfg.tag, cfg.listen
+            cfg.id, cfg.listen
         )));
     }
 
@@ -756,6 +809,8 @@ async fn spawn_listener(
         config: cfg,
         shutdown_tx,
         tasks,
+        tls_holder,
+        quic_endpoints,
     })
 }
 
@@ -779,7 +834,6 @@ async fn recv_udp_packet(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = use_pktinfo;
-
     let (len, peer) = socket.recv_from(buf).await?;
     Ok((len, peer, PktInfo::None))
 }
@@ -796,7 +850,6 @@ async fn send_udp_packet(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = pktinfo;
-
     socket.send_to(data, peer).await
 }
 
@@ -883,7 +936,6 @@ async fn send_udp_pktinfo_linux(
             unsafe {
                 match pktinfo {
                     PktInfo::V4(mut v4) if peer.is_ipv4() => {
-                        // Use received destination IP as reply source IP (`ipi_spec_dst`).
                         v4.ipi_spec_dst = v4.ipi_addr;
                         let space = libc::CMSG_SPACE(std::mem::size_of::<libc::in_pktinfo>() as u32)
                             as usize;
@@ -965,7 +1017,7 @@ async fn run_udp_loop(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut buf = vec![0u8; 65_535];
-    let listen_tag: Arc<str> = Arc::from(cfg.tag.as_str());
+    let listener_id: Arc<str> = Arc::from(cfg.id.as_str());
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
@@ -978,16 +1030,15 @@ async fn run_udp_loop(
                     Ok(v) => v,
                     Err(e) => {
                         if is_fd_exhausted(&e) {
-                            warn!(listener = %cfg.tag, error = %e, "UDP recv fd limit hit; backing off");
+                            warn!(listener = %cfg.id, error = %e, "UDP recv fd limit hit; backing off");
                             tokio::time::sleep(Duration::from_millis(10)).await;
                         } else {
-                            debug!(listener = %cfg.tag, error = %e, "UDP recv error");
+                            debug!(listener = %cfg.id, error = %e, "UDP recv error");
                         }
                         continue;
                     }
                 };
 
-                // Pre-spawn fast-reject filter (zero heap alloc / zero task spawn on junk).
                 if peer.port() == 0 || len < 12 || len > rigel_proto::MAX_INCOMING_QUERY_BYTES {
                     continue;
                 }
@@ -995,7 +1046,6 @@ async fn run_udp_loop(
                     continue;
                 };
                 if hdr.qr {
-                    // Never reflect responses back onto UDP (DNS amplification loop protection).
                     continue;
                 }
                 if hdr.tc || hdr.qdcount != 1 || hdr.ancount != 0 || hdr.nscount != 0 {
@@ -1006,15 +1056,14 @@ async fn run_udp_loop(
                 }
 
                 let Ok(permit) = inflight_sem.clone().try_acquire_owned() else {
-                    debug!(listener = %cfg.tag, %peer, "UDP inflight query cap reached, dropping packet");
                     continue;
                 };
 
                 let packet = buf[..len].to_vec();
                 let sock = socket.clone();
                 let rt = runtime.current();
-                let entry = cfg.entry.clone();
-                let tag = listen_tag.clone();
+                let workflow = cfg.workflow.clone();
+                let lid = listener_id.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let req = match decode_query(&packet) {
@@ -1026,9 +1075,9 @@ async fn run_udp_loop(
                             return;
                         }
                     };
-                    let mut ingress = IngressMeta::simple(tag, peer, Protocol::Udp);
+                    let mut ingress = IngressMeta::simple(lid, peer, Protocol::Udp);
                     ingress.local_addr = local_addr;
-                    match rt.handle_dns_reply(&entry, ingress, req.clone(), true).await {
+                    match rt.handle_dns_reply(&workflow, ingress, req.clone(), true).await {
                         DnsReply::Wire { bytes, .. } => {
                             let _ = send_udp_packet(&sock, &bytes, peer, pktinfo).await;
                         }
@@ -1037,6 +1086,7 @@ async fn run_udp_loop(
                                 let _ = send_udp_packet(&sock, &wire, peer, pktinfo).await;
                             }
                         }
+                        DnsReply::Drop => {}
                     }
                 });
             }
@@ -1048,15 +1098,17 @@ async fn run_udp_loop(
 async fn run_tcp_loop(
     listener: TcpListener,
     local_addr: SocketAddr,
-    tls: Option<Arc<TlsAcceptor>>,
+    tls: Option<Arc<ReloadableServerTls>>,
     cfg: ListenerConfig,
     runtime: Arc<RuntimeManager>,
     conn_limit: Arc<Semaphore>,
     per_ip: Arc<PerIpLimiter>,
     tls_sem: Arc<Semaphore>,
+    tcp_idle: Duration,
+    tcp_pipeline: usize,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let listen_tag: Arc<str> = Arc::from(cfg.tag.as_str());
+    let listener_id: Arc<str> = Arc::from(cfg.id.as_str());
     let pad_encrypted = cfg.pad_encrypted.unwrap_or(true);
     loop {
         tokio::select! {
@@ -1070,22 +1122,17 @@ async fn run_tcp_loop(
                     Ok(v) => v,
                     Err(e) => {
                         if is_fd_exhausted(&e) {
-                            warn!(listener = %cfg.tag, error = %e, "TCP accept fd limit hit; backing off");
                             tokio::time::sleep(Duration::from_millis(10)).await;
-                        } else if is_transient_accept_err(&e) {
-                            debug!(listener = %cfg.tag, error = %e, "transient TCP accept error");
-                        } else {
-                            warn!(listener = %cfg.tag, error = %e, "TCP accept error");
+                        } else if !is_transient_accept_err(&e) {
+                            warn!(listener = %cfg.id, error = %e, "TCP accept error");
                         }
                         continue;
                     }
                 };
                 let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
-                    debug!(listener = %cfg.tag, %peer, "TCP connection limit reached, dropping");
                     continue;
                 };
                 let Some(ip_guard) = per_ip.try_acquire(peer.ip()) else {
-                    debug!(listener = %cfg.tag, %peer, "TCP per-IP connection limit reached, dropping");
                     continue;
                 };
                 configure_tcp_stream(&stream);
@@ -1093,13 +1140,13 @@ async fn run_tcp_loop(
                 let tls = tls.clone();
                 let tls_sem = tls_sem.clone();
                 let rt = runtime.clone();
-                let entry = cfg.entry.clone();
-                let tag = listen_tag.clone();
+                let workflow = cfg.workflow.clone();
+                let lid = listener_id.clone();
                 let proto = cfg.protocol;
                 tokio::spawn(async move {
                     let _permit = permit;
                     let _ip_guard = ip_guard;
-                    if let Some(acceptor) = tls {
+                    if let Some(holder) = tls {
                         let Ok(Ok(hs_permit)) = tokio::time::timeout(
                             Duration::from_secs(5),
                             tls_sem.acquire_owned(),
@@ -1108,6 +1155,7 @@ async fn run_tcp_loop(
                         else {
                             return;
                         };
+                        let acceptor = TlsAcceptor::from(holder.current());
                         let tls_stream = match tokio::time::timeout(
                             Duration::from_secs(10),
                             acceptor.accept(stream),
@@ -1123,11 +1171,13 @@ async fn run_tcp_loop(
                             tls_stream,
                             local_addr,
                             peer,
-                            tag,
-                            entry,
+                            lid,
+                            workflow,
                             proto,
                             sni,
                             pad_encrypted,
+                            tcp_idle,
+                            tcp_pipeline,
                             rt,
                         )
                         .await;
@@ -1136,11 +1186,13 @@ async fn run_tcp_loop(
                             stream,
                             local_addr,
                             peer,
-                            tag,
-                            entry,
+                            lid,
+                            workflow,
                             proto,
                             None,
                             false,
+                            tcp_idle,
+                            tcp_pipeline,
                             rt,
                         )
                         .await;
@@ -1165,18 +1217,20 @@ async fn handle_dns_stream<S>(
     stream: S,
     local_addr: SocketAddr,
     peer: SocketAddr,
-    listen_tag: Arc<str>,
-    entry: String,
+    listener_id: Arc<str>,
+    workflow: String,
     protocol: Protocol,
     server_name: Option<Arc<str>>,
     pad_encrypted: bool,
+    base_idle: Duration,
+    pipeline_cap: usize,
     runtime: Arc<RuntimeManager>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(MAX_TCP_PIPELINE_INFLIGHT);
-    let inflight = Arc::new(Semaphore::new(MAX_TCP_PIPELINE_INFLIGHT));
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(pipeline_cap);
+    let inflight = Arc::new(Semaphore::new(pipeline_cap));
     let deadline = Instant::now() + TCP_MAX_CONN_LIFETIME;
 
     let writer_task = tokio::spawn(async move {
@@ -1200,7 +1254,7 @@ async fn handle_dns_stream<S>(
         let _ = tokio::time::timeout(Duration::from_secs(2), writer.shutdown()).await;
     });
 
-    let mut idle_timeout = TCP_IDLE_TIMEOUT;
+    let mut idle_timeout = base_idle;
     let mut len_buf = [0u8; 2];
 
     for _ in 0..MAX_TCP_QUERIES_PER_CONN {
@@ -1218,7 +1272,7 @@ async fn handle_dns_stream<S>(
             break;
         }
         let mut payload = vec![0u8; msg_len];
-        match tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read_exact(&mut payload)).await {
+        match tokio::time::timeout(base_idle, reader.read_exact(&mut payload)).await {
             Ok(Ok(_)) => {}
             _ => break,
         }
@@ -1232,7 +1286,6 @@ async fn handle_dns_stream<S>(
             break;
         };
 
-        // RFC 7828 EDNS TCP Keepalive: shorten idle timeout if client requests a shorter value.
         if let Some(edns) = req.extensions() {
             for (code, opt) in edns.options().as_ref() {
                 if u16::from(*code) == 11
@@ -1241,7 +1294,7 @@ async fn handle_dns_stream<S>(
                 {
                     let deciseconds = u16::from_be_bytes([raw[0], raw[1]]) as u64;
                     let requested = Duration::from_millis(deciseconds.saturating_mul(100));
-                    idle_timeout = requested.clamp(Duration::from_secs(2), TCP_IDLE_TIMEOUT);
+                    idle_timeout = requested.clamp(Duration::from_secs(2), base_idle);
                 }
             }
         }
@@ -1251,15 +1304,15 @@ async fn handle_dns_stream<S>(
         };
         let tx = tx.clone();
         let rt = runtime.current();
-        let entry = entry.clone();
-        let tag = listen_tag.clone();
+        let workflow = workflow.clone();
+        let lid = listener_id.clone();
         let sni = server_name.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let mut ingress = IngressMeta::simple(tag, peer, protocol);
+            let mut ingress = IngressMeta::simple(lid, peer, protocol);
             ingress.local_addr = local_addr;
             ingress.server_name = sni;
-            let mut resp = rt.handle_dns(&entry, ingress, req).await;
+            let mut resp = rt.handle_dns(&workflow, ingress, req).await;
             if let Ok(wire) = encode_maybe_padded(&mut resp, pad_encrypted && protocol.is_encrypted())
             {
                 let _ = tx.send(wire).await;
@@ -1274,10 +1327,10 @@ async fn handle_dns_stream<S>(
 #[derive(Clone)]
 struct DohState {
     runtime: Arc<RuntimeManager>,
-    listen_tag: Arc<str>,
+    listener_id: Arc<str>,
     local_addr: SocketAddr,
     url_path: Arc<str>,
-    entry: String,
+    workflow: String,
     trusted_proxies: Arc<IpPrefixTable>,
     pad_encrypted: bool,
 }
@@ -1286,7 +1339,7 @@ struct DohState {
 async fn run_doh_loop(
     listener: TcpListener,
     local_addr: SocketAddr,
-    tls: Option<Arc<TlsAcceptor>>,
+    tls: Option<Arc<ReloadableServerTls>>,
     trusted_proxies: Arc<IpPrefixTable>,
     cfg: ListenerConfig,
     runtime: Arc<RuntimeManager>,
@@ -1305,10 +1358,10 @@ async fn run_doh_loop(
     let pad_encrypted = tls.is_some() && cfg.pad_encrypted.unwrap_or(true);
     let state = DohState {
         runtime,
-        listen_tag: Arc::from(cfg.tag.as_str()),
+        listener_id: Arc::from(cfg.id.as_str()),
         local_addr,
         url_path: Arc::from(path.as_str()),
-        entry: cfg.entry,
+        workflow: cfg.workflow,
         trusted_proxies,
         pad_encrypted,
     };
@@ -1329,22 +1382,17 @@ async fn run_doh_loop(
                     Ok(v) => v,
                     Err(e) => {
                         if is_fd_exhausted(&e) {
-                            warn!(listener = %cfg.tag, error = %e, "DoH accept fd limit hit; backing off");
                             tokio::time::sleep(Duration::from_millis(10)).await;
-                        } else if is_transient_accept_err(&e) {
-                            debug!(listener = %cfg.tag, error = %e, "transient DoH accept error");
-                        } else {
-                            warn!(listener = %cfg.tag, error = %e, "DoH accept error");
+                        } else if !is_transient_accept_err(&e) {
+                            warn!(listener = %cfg.id, error = %e, "DoH accept error");
                         }
                         continue;
                     }
                 };
                 let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
-                    debug!(listener = %cfg.tag, %peer, "DoH connection limit reached, dropping");
                     continue;
                 };
                 let Some(ip_guard) = per_ip.try_acquire(peer.ip()) else {
-                    debug!(listener = %cfg.tag, %peer, "DoH per-IP connection limit reached, dropping");
                     continue;
                 };
                 configure_tcp_stream(&stream);
@@ -1376,7 +1424,7 @@ async fn run_doh_loop(
                         },
                     );
 
-                    if let Some(acceptor) = tls {
+                    if let Some(holder) = tls {
                         let Ok(Ok(hs_permit)) = tokio::time::timeout(
                             Duration::from_secs(5),
                             tls_sem.acquire_owned(),
@@ -1385,6 +1433,7 @@ async fn run_doh_loop(
                         else {
                             return;
                         };
+                        let acceptor = TlsAcceptor::from(holder.current());
                         let tls_stream = match tokio::time::timeout(
                             Duration::from_secs(10),
                             acceptor.accept(stream),
@@ -1527,7 +1576,6 @@ fn resolve_xff_client(
             }
         }
     }
-    // Walk right-to-left skipping explicitly trusted proxy hops; take rightmost untrusted IP.
     for ip in chain.into_iter().rev() {
         if !trusted_proxies.contains(ip) {
             return SocketAddr::new(ip, peer.port());
@@ -1560,7 +1608,7 @@ async fn doh_dispatch(
     }
     let client_peer = resolve_xff_client(peer, &headers, &state.trusted_proxies);
 
-    let mut ingress = IngressMeta::simple(state.listen_tag, client_peer, Protocol::Doh);
+    let mut ingress = IngressMeta::simple(state.listener_id, client_peer, Protocol::Doh);
     ingress.local_addr = state.local_addr;
     ingress.server_name = header_map.get("host").map(|s| Arc::from(s.as_str()));
     ingress.url_path = Some(state.url_path);
@@ -1569,13 +1617,12 @@ async fn doh_dispatch(
     let mut resp: Message = state
         .runtime
         .current()
-        .handle_dns(&state.entry, ingress, req)
+        .handle_dns(&state.workflow, ingress, req)
         .await;
     let cache_ctrl = if resp.response_code() == ResponseCode::NoError {
         let max_age = min_record_ttl(&resp).unwrap_or(0).min(86400);
         format!("max-age={max_age}")
     } else {
-        // RFC 8484 §5.1: prevent intermediaries from caching DNS error responses.
         "no-store".to_string()
     };
     match encode_maybe_padded(&mut resp, state.pad_encrypted) {
@@ -1592,7 +1639,7 @@ async fn doh_dispatch(
     }
 }
 
-async fn run_doq_loop(
+async fn run_doh3_loop(
     endpoint: quinn::Endpoint,
     local_addr: SocketAddr,
     cfg: ListenerConfig,
@@ -1601,7 +1648,175 @@ async fn run_doq_loop(
     per_ip: Arc<PerIpLimiter>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let listen_tag: Arc<str> = Arc::from(cfg.tag.as_str());
+    let listener_id: Arc<str> = Arc::from(cfg.id.as_str());
+    let expected_path = cfg
+        .url_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .unwrap_or("/dns-query")
+        .to_string();
+    let pad_encrypted = cfg.pad_encrypted.unwrap_or(true);
+
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    endpoint.close(0u32.into(), b"shutdown");
+                    break;
+                }
+            }
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else { break };
+                let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                    incoming.refuse();
+                    continue;
+                };
+                let peer_ip = incoming.remote_address().ip();
+                let Some(ip_guard) = per_ip.try_acquire(peer_ip) else {
+                    incoming.refuse();
+                    continue;
+                };
+                let rt = runtime.clone();
+                let workflow = cfg.workflow.clone();
+                let lid = listener_id.clone();
+                let expected_path = expected_path.clone();
+
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ip_guard = ip_guard;
+                    let Ok(Ok(conn)) =
+                        tokio::time::timeout(Duration::from_secs(10), incoming).await
+                    else {
+                        return;
+                    };
+                    let peer = conn.remote_address();
+                    let sni: Option<Arc<str>> = conn
+                        .handshake_data()
+                        .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+                        .and_then(|h| h.server_name)
+                        .map(Arc::<str>::from);
+
+                    let Ok(mut h3_conn) =
+                        h3::server::Connection::new(h3_quinn::Connection::new(conn)).await
+                    else {
+                        return;
+                    };
+
+                    while let Ok(Some(resolver)) = h3_conn.accept().await {
+                        let rt = rt.clone();
+                        let workflow = workflow.clone();
+                        let lid = lid.clone();
+                        let sni = sni.clone();
+                        let expected_path = expected_path.clone();
+                        tokio::spawn(async move {
+                            let Ok((req, mut stream)) = resolver.resolve_request().await else {
+                                return;
+                            };
+                            let path = req.uri().path();
+                            if path != expected_path {
+                                let _ = send_h3_status(&mut stream, StatusCode::NOT_FOUND).await;
+                                return;
+                            }
+                            let wire = match *req.method() {
+                                http::Method::POST => {
+                                    if !content_type_is_dns_message(req.headers()) {
+                                        let _ = send_h3_status(&mut stream, StatusCode::UNSUPPORTED_MEDIA_TYPE).await;
+                                        return;
+                                    }
+                                    let mut buf = Vec::with_capacity(512);
+                                    while let Ok(Some(chunk)) = stream.recv_data().await {
+                                        let slice = chunk.chunk();
+                                        if buf.len() + slice.len() > rigel_proto::MAX_INCOMING_QUERY_BYTES {
+                                            let _ = send_h3_status(&mut stream, StatusCode::PAYLOAD_TOO_LARGE).await;
+                                            return;
+                                        }
+                                        buf.extend_from_slice(slice);
+                                    }
+                                    buf
+                                }
+                                http::Method::GET => {
+                                    let Some(q) = req.uri().query() else {
+                                        let _ = send_h3_status(&mut stream, StatusCode::BAD_REQUEST).await;
+                                        return;
+                                    };
+                                    let dns_val = q.split('&').find_map(|pair| pair.strip_prefix("dns="));
+                                    let Some(b64) = dns_val else {
+                                        let _ = send_h3_status(&mut stream, StatusCode::BAD_REQUEST).await;
+                                        return;
+                                    };
+                                    let Ok(decoded) = URL_SAFE_NO_PAD.decode(b64.as_bytes()) else {
+                                        let _ = send_h3_status(&mut stream, StatusCode::BAD_REQUEST).await;
+                                        return;
+                                    };
+                                    decoded
+                                }
+                                _ => {
+                                    let _ = send_h3_status(&mut stream, StatusCode::METHOD_NOT_ALLOWED).await;
+                                    return;
+                                }
+                            };
+
+                            let Ok(dns_req) = decode_query(&wire) else {
+                                let _ = send_h3_status(&mut stream, StatusCode::BAD_REQUEST).await;
+                                return;
+                            };
+                            let mut ingress = IngressMeta::simple(lid, peer, Protocol::Doh3);
+                            ingress.local_addr = local_addr;
+                            ingress.server_name = sni;
+                            ingress.url_path = Some(Arc::from(path));
+
+                            let mut resp = rt.current().handle_dns(&workflow, ingress, dns_req).await;
+                            let cache_ctrl = if resp.response_code() == ResponseCode::NoError {
+                                let max_age = min_record_ttl(&resp).unwrap_or(0).min(86400);
+                                format!("max-age={max_age}")
+                            } else {
+                                "no-store".to_string()
+                            };
+                            if let Ok(bytes) = encode_maybe_padded(&mut resp, pad_encrypted)
+                                && let Ok(http_resp) = http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/dns-message")
+                                    .header(header::CACHE_CONTROL, cache_ctrl)
+                                    .body(())
+                                && stream.send_response(http_resp).await.is_ok()
+                            {
+                                let _ = stream.send_data(Bytes::from(bytes)).await;
+                                let _ = stream.finish().await;
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn send_h3_status(
+    stream: &mut h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    status: StatusCode,
+) -> std::result::Result<(), ()> {
+    let resp = http::Response::builder()
+        .status(status)
+        .body(())
+        .map_err(|_| ())?;
+    stream.send_response(resp).await.map_err(|_| ())?;
+    let _ = stream.finish().await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_doq_loop(
+    endpoint: quinn::Endpoint,
+    local_addr: SocketAddr,
+    cfg: ListenerConfig,
+    runtime: Arc<RuntimeManager>,
+    conn_limit: Arc<Semaphore>,
+    per_ip: Arc<PerIpLimiter>,
+    idle_timeout: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let listener_id: Arc<str> = Arc::from(cfg.id.as_str());
     let pad_encrypted = cfg.pad_encrypted.unwrap_or(true);
     loop {
         tokio::select! {
@@ -1623,8 +1838,8 @@ async fn run_doq_loop(
                     continue;
                 };
                 let rt = runtime.clone();
-                let entry = cfg.entry.clone();
-                let tag = listen_tag.clone();
+                let workflow = cfg.workflow.clone();
+                let lid = listener_id.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let _ip_guard = ip_guard;
@@ -1641,11 +1856,11 @@ async fn run_doq_loop(
                         .map(Arc::<str>::from);
 
                     while let Ok(Ok((mut send, mut recv))) =
-                        tokio::time::timeout(TCP_IDLE_TIMEOUT, conn.accept_bi()).await
+                        tokio::time::timeout(idle_timeout, conn.accept_bi()).await
                     {
                         let rt = rt.clone();
-                        let entry = entry.clone();
-                        let tag = tag.clone();
+                        let workflow = workflow.clone();
+                        let lid = lid.clone();
                         let sni = sni.clone();
                         let conn_clone = conn.clone();
                         tokio::spawn(async move {
@@ -1674,7 +1889,6 @@ async fn run_doq_loop(
                                 Ok(Ok(())) => {}
                                 _ => return,
                             }
-                            // Wait briefly for client FIN frame; reject trailing garbage bytes per RFC 9250.
                             let mut extra = [0u8; 1];
                             if let Ok(Ok(Some(_))) =
                                 tokio::time::timeout(Duration::from_millis(200), recv.read(&mut extra)).await
@@ -1688,17 +1902,16 @@ async fn run_doq_loop(
                                 let _ = send.reset(DOQ_PROTOCOL_ERROR.into());
                                 return;
                             };
-                            // RFC 9250 §4.2.1: DoQ query MUST use Message ID 0.
                             if req.id() != 0 {
                                 let _ = send.reset(DOQ_PROTOCOL_ERROR.into());
                                 conn_clone.close(DOQ_PROTOCOL_ERROR.into(), b"nonzero message id");
                                 return;
                             }
 
-                            let mut ingress = IngressMeta::simple(tag, peer, Protocol::Doq);
+                            let mut ingress = IngressMeta::simple(lid, peer, Protocol::Doq);
                             ingress.local_addr = local_addr;
                             ingress.server_name = sni;
-                            let mut resp = rt.current().handle_dns(&entry, ingress, req).await;
+                            let mut resp = rt.current().handle_dns(&workflow, ingress, req).await;
                             if let Ok(wire) = encode_maybe_padded(&mut resp, pad_encrypted)
                                 && wire.len() <= u16::MAX as usize
                             {

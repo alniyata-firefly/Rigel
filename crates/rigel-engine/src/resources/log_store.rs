@@ -1,0 +1,808 @@
+//! Query log store supporting:
+//! - Live bounded memory ring + SSE broadcast
+//! - Non-blocking SQLite WAL storage with composite indexes, multi-filter cursor pagination,
+//!   batched retention pruning + incremental vacuum, and startup 24h summary recovery
+//! - Non-blocking batched remote HTTP collector with exponential backoff
+
+use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::Utc;
+use ipnet::IpNet;
+use rigel_core::{LogStoreConfig, QueryContext, ReloadStash, ServerStats, TraceHop};
+use rigel_proto::{canonicalize_ip, extract_answer_ips, get_ede_codes};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
+use tracing::{debug, warn};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueryRecord {
+    pub id: u64,
+    pub timestamp: String,
+    pub client_ip: String,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    pub protocol: String,
+    pub listener_id: String,
+    pub domain: String,
+    pub qtype: String,
+    pub rcode: String,
+    pub answers: Vec<String>,
+    pub upstream: Option<String>,
+    pub route: Option<String>,
+    pub cache_hit: bool,
+    pub blocked: bool,
+    pub latency_ms: f64,
+    pub ede_codes: Vec<u16>,
+    #[serde(default)]
+    pub trace: Vec<TraceHop>,
+}
+
+#[derive(Debug, Default)]
+pub struct RecordQueryFilter {
+    pub source: String, // "memory" | "sqlite"
+    pub limit: usize,
+    pub cursor_id: Option<u64>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub domain: Option<String>,
+    pub client: Option<String>,
+    pub qtype: Option<String>,
+    pub rcode: Option<String>,
+    pub only_blocked: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecordQueryPage {
+    pub source: String,
+    pub items: Vec<QueryRecord>,
+    pub next_cursor_id: Option<u64>,
+    pub total_hint: Option<u64>,
+}
+
+enum ClientMatcher {
+    None,
+    Net(IpNet),
+    ExactIp(IpAddr),
+    Substring(String),
+}
+
+impl ClientMatcher {
+    fn from_filter(filter: Option<&str>) -> Self {
+        let Some(raw) = filter.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::None;
+        };
+        if let Ok(net) = raw.parse::<IpNet>() {
+            return Self::Net(net);
+        }
+        if let Ok(ip) = raw.parse::<IpAddr>() {
+            return Self::ExactIp(canonicalize_ip(ip));
+        }
+        Self::Substring(raw.to_ascii_lowercase())
+    }
+
+    fn matches(&self, client_ip_str: &str, device_name: Option<&str>) -> bool {
+        match self {
+            Self::None => true,
+            Self::Net(net) => client_ip_str
+                .parse::<IpAddr>()
+                .ok()
+                .is_some_and(|ip| net.contains(&canonicalize_ip(ip))),
+            Self::ExactIp(want) => client_ip_str
+                .parse::<IpAddr>()
+                .ok()
+                .is_some_and(|ip| canonicalize_ip(ip) == *want),
+            Self::Substring(sub) => {
+                client_ip_str.to_ascii_lowercase().contains(sub)
+                    || device_name.is_some_and(|d| d.to_ascii_lowercase().contains(sub))
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct LogStoreResource {
+    pub id: String,
+    pub storage: String,
+    pub ring_size: usize,
+    pub sqlite_path: Option<String>,
+    pub retention_days: u32,
+    pub restore_stats_on_start: bool,
+    remote_url: Option<String>,
+    remote_token: Option<String>,
+    remote_batch_size: usize,
+    remote_flush_ms: u64,
+    remote_max_retries: u32,
+    pub enable_trace: bool,
+    seq: AtomicU64,
+    ring: Arc<Mutex<VecDeque<Arc<QueryRecord>>>>,
+    sse_tx: broadcast::Sender<Arc<QueryRecord>>,
+    export_tx: Mutex<Option<mpsc::Sender<Arc<QueryRecord>>>>,
+    worker_handle: Mutex<Option<JoinHandle<()>>>,
+    exported_total: Arc<AtomicU64>,
+    dropped_total: Arc<AtomicU64>,
+    export_errors: Arc<AtomicU64>,
+    running: Arc<AtomicBool>,
+}
+
+impl LogStoreResource {
+    pub fn build(cfg: &LogStoreConfig, stash: &ReloadStash) -> Self {
+        let ring_size = cfg.ring_size.clamp(64, 50_000);
+        let mut ring = VecDeque::with_capacity(ring_size.min(4096));
+        let mut max_id = 0u64;
+        if let Some(stashed) = stash.audit_tails.get(&cfg.id)
+            && let Ok(items) = serde_json::from_value::<Vec<QueryRecord>>(stashed.clone())
+        {
+            for item in items {
+                max_id = max_id.max(item.id);
+                ring.push_back(Arc::new(item));
+            }
+        }
+        let (sse_tx, _) = broadcast::channel(512);
+        Self {
+            id: cfg.id.clone(),
+            storage: cfg.storage.trim().to_ascii_lowercase(),
+            ring_size,
+            sqlite_path: cfg.sqlite_path.clone(),
+            retention_days: cfg.retention_days.clamp(1, 3650),
+            restore_stats_on_start: cfg.restore_stats_on_start,
+            remote_url: cfg.remote_url.clone(),
+            remote_token: cfg.remote_token.clone(),
+            remote_batch_size: cfg.remote_batch_size,
+            remote_flush_ms: cfg.remote_flush_ms,
+            remote_max_retries: cfg.remote_max_retries,
+            enable_trace: cfg.enable_trace,
+            seq: AtomicU64::new(max_id),
+            ring: Arc::new(Mutex::new(ring)),
+            sse_tx,
+            export_tx: Mutex::new(None),
+            worker_handle: Mutex::new(None),
+            exported_total: Arc::new(AtomicU64::new(0)),
+            dropped_total: Arc::new(AtomicU64::new(0)),
+            export_errors: Arc::new(AtomicU64::new(0)),
+            running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn record(&self, ctx: &QueryContext) {
+        let latency_ms = ctx.started_at.elapsed().as_secs_f64() * 1000.0;
+        let domain = ctx.qname_normalized().to_string();
+        let qtype = ctx
+            .first_qtype()
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| "UNKNOWN".into());
+        let (rcode, answers, ede_codes) = if ctx.drop_response {
+            ("DROPPED".into(), Vec::new(), Vec::new())
+        } else if let Some(resp) = ctx.response.as_ref() {
+            (
+                rigel_proto::response_code_mnemonic(resp.response_code()),
+                extract_answer_ips(resp)
+                    .into_iter()
+                    .map(|ip| ip.to_string())
+                    .collect(),
+                get_ede_codes(resp),
+            )
+        } else if let Some(rc) = ctx.wire_rcode {
+            let ans = ctx
+                .wire_answer_summary
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.split(", ").map(ToOwned::to_owned).collect())
+                .unwrap_or_default();
+            (rigel_proto::response_code_mnemonic(rc), ans, Vec::new())
+        } else {
+            ("NO_RESP".into(), Vec::new(), Vec::new())
+        };
+
+        let rec = Arc::new(QueryRecord {
+            id: self.seq.fetch_add(1, Ordering::Relaxed) + 1,
+            timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            client_ip: ctx.ingress.client_ip().to_string(),
+            device_name: ctx.device_name.as_ref().map(|s| s.to_string()),
+            protocol: ctx.ingress.protocol.as_str().to_string(),
+            listener_id: ctx.ingress.listener_id.to_string(),
+            domain,
+            qtype,
+            rcode,
+            answers,
+            upstream: ctx.upstream_id.as_ref().map(|s| s.to_string()),
+            route: ctx.route_label.clone(),
+            cache_hit: ctx.cache_hit,
+            blocked: ctx.blocked,
+            latency_ms: (latency_ms * 100.0).round() / 100.0,
+            ede_codes,
+            trace: ctx.trace.clone(),
+        });
+
+        {
+            let mut g = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+            while g.len() >= self.ring_size {
+                g.pop_front();
+            }
+            g.push_back(rec.clone());
+        }
+        let _ = self.sse_tx.send(rec.clone());
+
+        if let Ok(g) = self.export_tx.lock()
+            && let Some(tx) = g.as_ref()
+            && tx.try_send(rec).is_err()
+        {
+            self.dropped_total.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<QueryRecord>> {
+        self.sse_tx.subscribe()
+    }
+
+    pub async fn query_records(&self, filter: RecordQueryFilter) -> RecordQueryPage {
+        if filter.source.eq_ignore_ascii_case("sqlite")
+            && self.storage == "sqlite"
+            && let Some(path) = self.sqlite_path.clone().filter(|s| !s.trim().is_empty())
+        {
+            let res = tokio::task::spawn_blocking(move || query_sqlite_page(&path, &filter))
+                .await
+                .unwrap_or_else(|_| RecordQueryPage {
+                    source: "sqlite".into(),
+                    items: Vec::new(),
+                    next_cursor_id: None,
+                    total_hint: None,
+                });
+            return res;
+        }
+
+        let dom = filter.domain.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        let qtype_f = filter.qtype.as_deref().map(|s| s.trim().to_ascii_uppercase());
+        let rcode_f = filter.rcode.as_deref().map(|s| s.trim().to_ascii_uppercase());
+        let client_matcher = ClientMatcher::from_filter(filter.client.as_deref());
+        let limit = filter.limit.clamp(1, self.ring_size.min(500));
+
+        let guard = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        let items: Vec<QueryRecord> = guard
+            .iter()
+            .rev()
+            .filter(|r| filter.cursor_id.is_none_or(|cid| r.id < cid))
+            .filter(|r| !filter.only_blocked || r.blocked)
+            .filter(|r| {
+                dom.as_deref()
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|d| r.domain.contains(d))
+            })
+            .filter(|r| {
+                qtype_f
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|q| r.qtype.eq_ignore_ascii_case(q))
+            })
+            .filter(|r| {
+                rcode_f
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|c| r.rcode.eq_ignore_ascii_case(c))
+            })
+            .filter(|r| client_matcher.matches(&r.client_ip, r.device_name.as_deref()))
+            .take(limit)
+            .map(|r| (**r).clone())
+            .collect();
+        let next_cursor_id = if items.len() == limit {
+            items.last().map(|r| r.id)
+        } else {
+            None
+        };
+        RecordQueryPage {
+            source: "memory".into(),
+            items,
+            next_cursor_id,
+            total_hint: Some(guard.len() as u64),
+        }
+    }
+
+    pub async fn start(&self, stats: Arc<ServerStats>) {
+        self.running.store(true, Ordering::Release);
+        match self.storage.as_str() {
+            "remote" => {
+                if let Some(url) = self.remote_url.clone().filter(|s| !s.trim().is_empty()) {
+                    let (tx, rx) = mpsc::channel(4096);
+                    if let Ok(mut g) = self.export_tx.lock() {
+                        *g = Some(tx);
+                    }
+                    let h = self.spawn_remote_worker(rx, url);
+                    if let Ok(mut g) = self.worker_handle.lock() {
+                        *g = Some(h);
+                    }
+                }
+            }
+            "sqlite" => {
+                if let Some(path) = self.sqlite_path.clone().filter(|s| !s.trim().is_empty()) {
+                    if self.restore_stats_on_start {
+                        let p = path.clone();
+                        let st = stats.clone();
+                        let _ = tokio::task::spawn_blocking(move || restore_sqlite_stats(&p, &st))
+                            .await;
+                    }
+                    let (tx, rx) = mpsc::channel(4096);
+                    if let Ok(mut g) = self.export_tx.lock() {
+                        *g = Some(tx);
+                    }
+                    let h = self.spawn_sqlite_worker(rx, path);
+                    if let Ok(mut g) = self.worker_handle.lock() {
+                        *g = Some(h);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub async fn stop(&self) {
+        self.running.store(false, Ordering::Release);
+        if let Ok(mut g) = self.export_tx.lock() {
+            *g = None;
+        }
+        let handle = self.worker_handle.lock().ok().and_then(|mut g| g.take());
+        if let Some(h) = handle {
+            let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        }
+    }
+
+    pub fn export_stash(&self) -> serde_json::Value {
+        let guard = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        let tail: Vec<QueryRecord> = guard
+            .iter()
+            .rev()
+            .take(200)
+            .rev()
+            .map(|r| (**r).clone())
+            .collect();
+        serde_json::to_value(tail).unwrap_or(serde_json::Value::Null)
+    }
+
+    pub fn status_json(&self) -> serde_json::Value {
+        let ring_len = self.ring.lock().map(|g| g.len()).unwrap_or(0);
+        serde_json::json!({
+            "id": self.id,
+            "storage": self.storage,
+            "ring_len": ring_len,
+            "ring_size": self.ring_size,
+            "sqlite_enabled": self.storage == "sqlite" && self.sqlite_path.as_deref().is_some_and(|s| !s.is_empty()),
+            "exported_total": self.exported_total.load(Ordering::Relaxed),
+            "dropped_total": self.dropped_total.load(Ordering::Relaxed),
+            "export_errors": self.export_errors.load(Ordering::Relaxed),
+        })
+    }
+
+    fn spawn_remote_worker(&self, mut rx: mpsc::Receiver<Arc<QueryRecord>>, url: String) -> JoinHandle<()> {
+        let token = self.remote_token.clone();
+        let batch_size = self.remote_batch_size.clamp(1, 2000);
+        let flush_interval = Duration::from_millis(self.remote_flush_ms.clamp(200, 60_000));
+        let max_retries = self.remote_max_retries.clamp(1, 10);
+        let exported = self.exported_total.clone();
+        let dropped = self.dropped_total.clone();
+        let errors = self.export_errors.clone();
+        let running = self.running.clone();
+        let id = self.id.clone();
+
+        tokio::spawn(async move {
+            let Ok(client) = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(5))
+                .use_rustls_tls()
+                .build()
+            else {
+                return;
+            };
+            let mut batch: Vec<Arc<QueryRecord>> = Vec::with_capacity(batch_size);
+            let mut ticker = tokio::time::interval(flush_interval);
+
+            loop {
+                tokio::select! {
+                    maybe = rx.recv() => {
+                        match maybe {
+                            Some(rec) => {
+                                batch.push(rec);
+                                if batch.len() >= batch_size {
+                                    flush_remote(&client, &url, token.as_deref(), &mut batch, max_retries, &exported, &dropped, &errors, &id).await;
+                                }
+                            }
+                            None => {
+                                if !batch.is_empty() {
+                                    flush_remote(&client, &url, token.as_deref(), &mut batch, max_retries, &exported, &dropped, &errors, &id).await;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        if !batch.is_empty() {
+                            flush_remote(&client, &url, token.as_deref(), &mut batch, max_retries, &exported, &dropped, &errors, &id).await;
+                        }
+                        if !running.load(Ordering::Acquire) && rx.is_closed() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn spawn_sqlite_worker(&self, mut rx: mpsc::Receiver<Arc<QueryRecord>>, path: String) -> JoinHandle<()> {
+        let exported = self.exported_total.clone();
+        let errors = self.export_errors.clone();
+        let retention_days = self.retention_days;
+        let id = self.id.clone();
+
+        tokio::task::spawn_blocking(move || {
+            if let Some(parent) = Path::new(&path).parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let Ok(mut conn) = rusqlite::Connection::open(&path) else {
+                warn!(log_store = %id, path, "failed to open sqlite query log db");
+                return;
+            };
+            init_sqlite_schema(&conn);
+
+            let mut counter = 0u64;
+            while let Some(rec) = rx.blocking_recv() {
+                let mut batch = vec![rec];
+                while batch.len() < 100 {
+                    match rx.try_recv() {
+                        Ok(item) => batch.push(item),
+                        Err(_) => break,
+                    }
+                }
+                if let Ok(tx) = conn.transaction() {
+                    let mut ok = true;
+                    for item in &batch {
+                        let ans = item.answers.join(",");
+                        let trace_json = serde_json::to_string(&item.trace).unwrap_or_default();
+                        if tx
+                            .execute(
+                                "INSERT INTO query_logs (ts, client_ip, device_name, protocol, listener_id, domain, qtype, rcode, answers, upstream, route, cache_hit, blocked, latency_ms, trace_json)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                                rusqlite::params![
+                                    item.timestamp,
+                                    item.client_ip,
+                                    item.device_name,
+                                    item.protocol,
+                                    item.listener_id,
+                                    item.domain,
+                                    item.qtype,
+                                    item.rcode,
+                                    ans,
+                                    item.upstream,
+                                    item.route,
+                                    i32::from(item.cache_hit),
+                                    i32::from(item.blocked),
+                                    item.latency_ms,
+                                    trace_json,
+                                ],
+                            )
+                            .is_err()
+                        {
+                            ok = false;
+                            errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    if ok && tx.commit().is_ok() {
+                        exported.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                    }
+                }
+                counter += batch.len() as u64;
+                if counter >= 5000 {
+                    counter = 0;
+                    let cutoff = (Utc::now() - chrono::Duration::days(retention_days as i64))
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                    for _ in 0..5 {
+                        match conn.execute(
+                            "DELETE FROM query_logs WHERE id IN (SELECT id FROM query_logs WHERE ts < ?1 LIMIT 2000)",
+                            [&cutoff],
+                        ) {
+                            Ok(n) if n < 2000 => break,
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = conn.execute_batch(
+                        "PRAGMA incremental_vacuum(200); PRAGMA wal_checkpoint(PASSIVE);",
+                    );
+                }
+            }
+        })
+    }
+}
+
+fn init_sqlite_schema(conn: &rusqlite::Connection) {
+    let _ = conn.execute_batch(
+        "PRAGMA busy_timeout=5000;
+         PRAGMA auto_vacuum=INCREMENTAL;
+         PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         CREATE TABLE IF NOT EXISTS query_logs (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           ts TEXT NOT NULL,
+           client_ip TEXT NOT NULL,
+           device_name TEXT,
+           protocol TEXT NOT NULL,
+           listener_id TEXT NOT NULL DEFAULT '',
+           domain TEXT NOT NULL,
+           qtype TEXT NOT NULL,
+           rcode TEXT NOT NULL,
+           answers TEXT NOT NULL,
+           upstream TEXT,
+           route TEXT,
+           cache_hit INTEGER NOT NULL,
+           blocked INTEGER NOT NULL,
+           latency_ms REAL NOT NULL,
+           trace_json TEXT NOT NULL DEFAULT '[]'
+         );
+         CREATE INDEX IF NOT EXISTS idx_query_logs_ts ON query_logs(ts DESC);
+         CREATE INDEX IF NOT EXISTS idx_query_logs_domain_ts ON query_logs(domain, ts DESC);
+         CREATE INDEX IF NOT EXISTS idx_query_logs_client_ts ON query_logs(client_ip, ts DESC);",
+    );
+}
+
+fn query_sqlite_page(path: &str, filter: &RecordQueryFilter) -> RecordQueryPage {
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return RecordQueryPage {
+            source: "sqlite".into(),
+            items: Vec::new(),
+            next_cursor_id: None,
+            total_hint: None,
+        };
+    };
+    let _ = conn.busy_timeout(Duration::from_secs(3));
+
+    let mut clauses: Vec<String> = Vec::new();
+    let mut params: Vec<rusqlite::types::Value> = Vec::new();
+
+    if let Some(cid) = filter.cursor_id {
+        clauses.push("id < ?".into());
+        params.push(rusqlite::types::Value::Integer(cid as i64));
+    }
+    if let Some(since) = filter.since.as_deref().filter(|s| !s.trim().is_empty()) {
+        clauses.push("ts >= ?".into());
+        params.push(rusqlite::types::Value::Text(since.trim().to_string()));
+    }
+    if let Some(until) = filter.until.as_deref().filter(|s| !s.trim().is_empty()) {
+        clauses.push("ts <= ?".into());
+        params.push(rusqlite::types::Value::Text(until.trim().to_string()));
+    }
+    if let Some(dom) = filter.domain.as_deref().filter(|s| !s.trim().is_empty()) {
+        clauses.push("domain LIKE ?".into());
+        params.push(rusqlite::types::Value::Text(format!(
+            "%{}%",
+            dom.trim().to_ascii_lowercase()
+        )));
+    }
+    if let Some(cli) = filter.client.as_deref().filter(|s| !s.trim().is_empty()) {
+        clauses.push("(client_ip LIKE ? OR IFNULL(device_name, '') LIKE ?)".into());
+        let pat = format!("%{}%", cli.trim());
+        params.push(rusqlite::types::Value::Text(pat.clone()));
+        params.push(rusqlite::types::Value::Text(pat));
+    }
+    if let Some(qt) = filter.qtype.as_deref().filter(|s| !s.trim().is_empty()) {
+        clauses.push("UPPER(qtype) = ?".into());
+        params.push(rusqlite::types::Value::Text(qt.trim().to_ascii_uppercase()));
+    }
+    if let Some(rc) = filter.rcode.as_deref().filter(|s| !s.trim().is_empty()) {
+        clauses.push("UPPER(rcode) = ?".into());
+        params.push(rusqlite::types::Value::Text(rc.trim().to_ascii_uppercase()));
+    }
+    if filter.only_blocked {
+        clauses.push("blocked = 1".into());
+    }
+
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+    let limit = filter.limit.clamp(1, 500);
+    let sql = format!(
+        "SELECT id, ts, client_ip, device_name, protocol, listener_id, domain, qtype, rcode, answers, upstream, route, cache_hit, blocked, latency_ms, trace_json
+         FROM query_logs {where_sql} ORDER BY id DESC LIMIT {}",
+        limit + 1
+    );
+
+    let mut items = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        let param_refs: Vec<&dyn rusqlite::ToSql> =
+            params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        if let Ok(rows) = stmt.query_map(param_refs.as_slice(), |row| {
+            let ans_str: String = row.get(9)?;
+            let answers = ans_str
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            let trace_str: String = row.get::<_, String>(15).unwrap_or_default();
+            let trace: Vec<TraceHop> = serde_json::from_str(&trace_str).unwrap_or_default();
+            Ok(QueryRecord {
+                id: row.get::<_, i64>(0)? as u64,
+                timestamp: row.get(1)?,
+                client_ip: row.get(2)?,
+                device_name: row.get(3)?,
+                protocol: row.get(4)?,
+                listener_id: row.get(5)?,
+                domain: row.get(6)?,
+                qtype: row.get(7)?,
+                rcode: row.get(8)?,
+                answers,
+                upstream: row.get(10)?,
+                route: row.get(11)?,
+                cache_hit: row.get::<_, i32>(12)? != 0,
+                blocked: row.get::<_, i32>(13)? != 0,
+                latency_ms: row.get(14)?,
+                ede_codes: Vec::new(),
+                trace,
+            })
+        }) {
+            for r in rows.flatten() {
+                items.push(r);
+            }
+        }
+    }
+
+    let has_more = items.len() > limit;
+    if has_more {
+        items.truncate(limit);
+    }
+    let next_cursor_id = if has_more {
+        items.last().map(|r| r.id)
+    } else {
+        None
+    };
+
+    RecordQueryPage {
+        source: "sqlite".into(),
+        items,
+        next_cursor_id,
+        total_hint: None,
+    }
+}
+
+fn restore_sqlite_stats(path: &str, stats: &ServerStats) {
+    if !Path::new(path).is_file() {
+        return;
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return;
+    };
+    let since = (Utc::now() - chrono::Duration::hours(24))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    let summary = conn.query_row(
+        "SELECT COUNT(*), IFNULL(SUM(cache_hit),0), IFNULL(SUM(blocked),0),
+                IFNULL(SUM(CASE WHEN rcode='SERVFAIL' THEN 1 ELSE 0 END),0),
+                IFNULL(AVG(latency_ms),0.0)
+         FROM query_logs WHERE ts >= ?1",
+        [&since],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)? as u64,
+                row.get::<_, i64>(1)? as u64,
+                row.get::<_, i64>(2)? as u64,
+                row.get::<_, i64>(3)? as u64,
+                row.get::<_, f64>(4)?,
+            ))
+        },
+    );
+    let Ok((total, hits, blocked, errors, avg_ms)) = summary else {
+        return;
+    };
+    if total == 0 {
+        return;
+    }
+
+    let read_group = |sql: &str| -> HashMap<String, u64> {
+        let mut map = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(sql)
+            && let Ok(rows) = stmt.query_map([&since], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+            })
+        {
+            for (k, v) in rows.flatten() {
+                map.insert(k, v);
+            }
+        }
+        map
+    };
+
+    let read_top = |sql: &str| -> Vec<(String, u64)> {
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(sql)
+            && let Ok(rows) = stmt.query_map([&since], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+            })
+        {
+            for pair in rows.flatten() {
+                out.push(pair);
+            }
+        }
+        out
+    };
+
+    let rcodes = read_group("SELECT rcode, COUNT(*) FROM query_logs WHERE ts >= ?1 GROUP BY rcode");
+    let qtypes = read_group("SELECT qtype, COUNT(*) FROM query_logs WHERE ts >= ?1 GROUP BY qtype");
+    let protos =
+        read_group("SELECT protocol, COUNT(*) FROM query_logs WHERE ts >= ?1 GROUP BY protocol");
+    let top_domains = read_top(
+        "SELECT domain, COUNT(*) AS c FROM query_logs WHERE ts >= ?1 GROUP BY domain ORDER BY c DESC LIMIT 15",
+    );
+    let top_clients = read_top(
+        "SELECT client_ip, COUNT(*) AS c FROM query_logs WHERE ts >= ?1 GROUP BY client_ip ORDER BY c DESC LIMIT 15",
+    );
+
+    stats.restore_summary(
+        total,
+        hits,
+        blocked,
+        errors,
+        avg_ms,
+        rcodes,
+        qtypes,
+        protos,
+        top_domains,
+        top_clients,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_remote(
+    client: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+    batch: &mut Vec<Arc<QueryRecord>>,
+    max_retries: u32,
+    exported: &AtomicU64,
+    dropped: &AtomicU64,
+    errors: &AtomicU64,
+    id: &str,
+) {
+    let payload: Vec<&QueryRecord> = batch.iter().map(|r| r.as_ref()).collect();
+    let mut backoff_ms = 300u64;
+    for attempt in 0..max_retries {
+        let mut req = client.post(url).json(&payload);
+        if let Some(tok) = token.filter(|s| !s.trim().is_empty()) {
+            req = req.bearer_auth(tok);
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                exported.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                batch.clear();
+                return;
+            }
+            Ok(resp) => {
+                errors.fetch_add(1, Ordering::Relaxed);
+                let status = resp.status();
+                if status.is_client_error() && status.as_u16() != 429 {
+                    break;
+                }
+            }
+            Err(e) => {
+                errors.fetch_add(1, Ordering::Relaxed);
+                debug!(log_store = %id, attempt, error = %e, "remote log send failed");
+            }
+        }
+        if attempt + 1 < max_retries {
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            backoff_ms = (backoff_ms * 2).min(5000);
+        }
+    }
+    dropped.fetch_add(batch.len() as u64, Ordering::Relaxed);
+    batch.clear();
+}

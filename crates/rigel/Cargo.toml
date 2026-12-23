@@ -12,9 +12,10 @@ path = "src/main.rs"
 rigel-proto = { path = "../rigel-proto" }
 rigel-core = { path = "../rigel-core" }
 rigel-net = { path = "../rigel-net" }
-rigel-plugins = { path = "../rigel-plugins" }
+rigel-engine = { path = "../rigel-engine" }
 rigel-api = { path = "../rigel-api" }
 clap.workspace = true
+libc.workspace = true
 rustls.workspace = true
 tokio.workspace = true
 tracing.workspace = true

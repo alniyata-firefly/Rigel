@@ -1,7 +1,7 @@
-//! Control-plane HTTP/JSON/SSE API & embedded WebUI server for Rigel.
+//! Control-plane HTTP/JSON/SSE API & embedded WebUI server for Rigel 0.1.0.
 
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,14 +18,10 @@ use base64::Engine;
 use futures::stream;
 use rigel_core::{
     ApiAuthConfig, IngressMeta, LogBuffer, Protocol, QueryContext, Result, RigelError,
-    RuntimeManager,
+    RuntimeManager, build_schema_catalog,
 };
+use rigel_engine::{ClassifierOverrides, RecordQueryFilter, RigelEngine};
 use rigel_net::ListenerHost;
-use rigel_plugins::{
-    AdGuardRulePlugin, CacheAction, ClassifierOverrides, DomainClassifierRule,
-    DynamicDomainSetRule, ForwardAction, HealthFallbackAction, IpSelectorAction,
-    QueryRecorderAction, SmartDualstackAction,
-};
 use rigel_proto::{
     Edns, Message, Query, RecordType, extract_answer_ips, finalize_response, get_ede_codes,
     parse_fqdn,
@@ -135,11 +131,16 @@ fn read_sys_metrics_value(sys: &System, pid: Pid) -> serde_json::Value {
     })
 }
 
+fn engine_ref(rt: &rigel_core::Runtime) -> Option<&RigelEngine> {
+    rt.engine.as_any().downcast_ref::<RigelEngine>()
+}
+
 pub fn build_router(state: Arc<ApiState>) -> Router {
     let api_routes = Router::new()
         .route("/healthz", get(healthz))
         .route("/overview", get(overview))
-        .route("/catalog", get(catalog))
+        .route("/summary", get(summary))
+        .route("/schema", get(schema_catalog))
         .route("/config", get(get_config).put(put_config))
         .route("/config/validate", post(validate_config))
         .route("/reload", post(trigger_reload))
@@ -148,35 +149,57 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
         .route("/logs", get(get_logs))
         .route("/logs/stream", get(stream_logs))
         .route("/dns/test", post(dns_test))
-        .route("/plugins", get(list_plugins))
-        .route("/plugins/{tag}/status", get(plugin_status))
+        // Resource & workflow runtime control routes
         .route(
-            "/plugins/{tag}/health",
-            get(plugin_health_get).post(plugin_health_set),
+            "/resources/upstreams/{id}/egress",
+            get(upstream_egress_get).post(upstream_egress_post),
         )
         .route(
-            "/plugins/{tag}/egress",
-            get(plugin_egress_get).post(plugin_egress_post),
+            "/workflows/{wf}/nodes/{node}/failover",
+            post(workflow_node_failover),
         )
-        .route("/plugins/{tag}/cache", get(plugin_cache_get))
-        .route("/plugins/{tag}/cache/flush", post(plugin_cache_flush))
-        .route("/plugins/{tag}/stats", get(plugin_stats))
-        .route("/plugins/{tag}/records", get(plugin_records))
-        .route("/plugins/{tag}/stream", get(plugin_records_stream))
-        .route("/plugins/{tag}/subscriptions", get(plugin_subscriptions))
-        .route("/plugins/{tag}/sync", post(plugin_sync))
-        .route("/plugins/{tag}/test", post(plugin_rule_test))
         .route(
-            "/plugins/{tag}/overrides",
-            get(plugin_overrides_get).put(plugin_overrides_put),
+            "/resources/rulesets/{kind}/{id}/sync",
+            post(ruleset_sync),
         )
-        .route("/plugins/{tag}/learned", get(plugin_learned_get))
-        .route("/plugins/{tag}/learned/clear", post(plugin_learned_clear))
+        .route(
+            "/resources/rulesets/{kind}/{id}/test",
+            post(ruleset_test),
+        )
+        .route(
+            "/resources/domain-sets/{id}/overrides",
+            get(domain_set_overrides_get).put(domain_set_overrides_put),
+        )
+        .route(
+            "/resources/domain-sets/{id}/learned",
+            get(domain_set_learned_get),
+        )
+        .route(
+            "/resources/domain-sets/{id}/learned/clear",
+            post(domain_set_learned_clear),
+        )
+        .route("/resources/adblocks/{id}/pause", post(adblock_pause))
+        .route(
+            "/resources/local-dns/{id}/devices",
+            get(local_dns_devices),
+        )
+        .route("/resources/caches/{id}/entries", get(cache_entries))
+        .route("/resources/caches/{id}/flush", post(cache_flush))
+        .route("/resources/optimizers/{id}/probes", get(optimizer_probes))
+        .route("/resources/optimizers/{id}/flush", post(optimizer_flush))
+        .route(
+            "/resources/log-stores/{id}/records",
+            get(log_store_records),
+        )
+        .route(
+            "/resources/log-stores/{id}/stream",
+            get(log_store_stream),
+        )
         .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
         .layer(middleware::from_fn(no_store_middleware))
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
 
-    // Same-origin default CORS; honor explicit `api.cors_origins` whitelist when configured (`B15`).
+    // Same-origin default CORS; honor explicit `api.cors_origins` whitelist when configured.
     let allowed_origins: Vec<HeaderValue> = state
         .manager
         .current()
@@ -198,7 +221,13 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
     if !allowed_origins.is_empty() {
         let cors = CorsLayer::new()
             .allow_origin(AllowOrigin::list(allowed_origins))
-            .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS])
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::DELETE,
+                Method::OPTIONS,
+            ])
             .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT])
             .allow_credentials(true);
         router = router.layer(cors);
@@ -248,7 +277,6 @@ async fn auth_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    // Exact path match inside nested `/api` router (`F06`).
     if req.uri().path() == "/healthz" {
         return next.run(req).await;
     }
@@ -299,7 +327,7 @@ fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
 /// - Resolves symlinks to the real target path
 /// - Preserves existing Unix file mode (defaults to `0600`)
 /// - Writes unique temp file in same directory + atomic rename
-/// - Falls back to in-place write on `EBUSY`/`EXDEV` (container bind mounts, `E01`)
+/// - Falls back to in-place write on `EBUSY`/`EXDEV` (container bind mounts)
 fn write_config_safe(path: &Path, content: &str) -> std::io::Result<()> {
     let target: PathBuf = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     #[cfg(unix)]
@@ -368,49 +396,7 @@ async fn healthz(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> 
 async fn overview(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
     let rt = state.manager.current();
     let stats = rt.stats.snapshot();
-    let mut failovers = Vec::new();
-    let mut forwards = Vec::new();
-    let mut caches = Vec::new();
-    let mut selectors = Vec::new();
-    let mut dualstacks = Vec::new();
-    let mut recorders = Vec::new();
-
-    for (tag, act) in &rt.actions {
-        if let Some(hf) = act.as_any().downcast_ref::<HealthFallbackAction>() {
-            failovers.push(hf.status());
-        } else if let Some(fwd) = act.as_any().downcast_ref::<ForwardAction>() {
-            forwards.push(serde_json::json!({
-                "tag": tag,
-                "upstreams": fwd.metrics_snapshot(),
-                "egress": fwd.egress_status(),
-            }));
-        } else if let Some(c) = act.as_any().downcast_ref::<CacheAction>() {
-            caches.push(c.stats());
-        } else if let Some(sel) = act.as_any().downcast_ref::<IpSelectorAction>() {
-            selectors.push(sel.stats());
-        } else if let Some(ds) = act.as_any().downcast_ref::<SmartDualstackAction>() {
-            dualstacks.push(ds.stats());
-        } else if let Some(rec) = act.as_any().downcast_ref::<QueryRecorderAction>() {
-            recorders.push(rec.status());
-        }
-    }
-
-    let mut adguards = Vec::new();
-    let mut classifiers = Vec::new();
-    let mut dynamic_sets = Vec::new();
-    for (tag, rule) in &rt.rules {
-        if let Some(ag) = rule.as_any().downcast_ref::<AdGuardRulePlugin>() {
-            adguards.push(ag.summary());
-        } else if let Some(cls) = rule.as_any().downcast_ref::<DomainClassifierRule>() {
-            classifiers.push(cls.summary());
-        } else if let Some(ds) = rule.as_any().downcast_ref::<DynamicDomainSetRule>() {
-            dynamic_sets.push(serde_json::json!({
-                "tag": tag,
-                "entries": ds.list().len(),
-            }));
-        }
-    }
-
+    let resources = rt.engine.overview_json();
     let system = state.system_metrics().await;
 
     Json(serde_json::json!({
@@ -420,21 +406,30 @@ async fn overview(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value>
         "system": system,
         "stats": stats,
         "listeners": state.listeners.snapshots().await,
-        "failovers": failovers,
-        "forwards": forwards,
-        "caches": caches,
-        "selectors": selectors,
-        "dualstacks": dualstacks,
-        "recorders": recorders,
-        "adguards": adguards,
-        "classifiers": classifiers,
-        "dynamic_sets": dynamic_sets,
+        "resources": resources,
     }))
 }
 
-async fn catalog(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
-    let items = state.manager.registry().catalog();
-    Json(serde_json::json!({ "plugins": items }))
+/// Concise summary endpoint tailored for Home Assistant & external monitors.
+async fn summary(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
+    let rt = state.manager.current();
+    let mut val = rt.engine.summary_json();
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "version".into(),
+            serde_json::json!(env!("CARGO_PKG_VERSION")),
+        );
+        obj.insert(
+            "uptime_secs".into(),
+            serde_json::json!(state.manager.uptime_secs()),
+        );
+        obj.insert("config_version".into(), serde_json::json!(rt.version));
+    }
+    Json(val)
+}
+
+async fn schema_catalog() -> Json<serde_json::Value> {
+    Json(serde_json::to_value(build_schema_catalog()).unwrap_or_default())
 }
 
 async fn get_config(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
@@ -444,7 +439,7 @@ async fn get_config(State(state): State<Arc<ApiState>>) -> Json<serde_json::Valu
         "version": rt.version,
         "raw": rt.raw_config,
         "config": rt.config,
-        "graph": rt.graph,
+        "validation": rt.validation,
     }))
 }
 
@@ -472,7 +467,7 @@ async fn put_config(
         (None, None) => return json_err(StatusCode::BAD_REQUEST, "missing raw or config payload"),
     };
 
-    let (_parsed, graph) = match state.manager.validate_raw(&raw) {
+    let (_parsed, validation) = match state.manager.validate_raw(&raw) {
         Ok(ok) => ok,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
@@ -487,18 +482,22 @@ async fn put_config(
                 format!("write config failed: {e}"),
             );
         }
-        return Json(serde_json::json!({ "ok": true, "reloaded": false, "graph": graph }))
-            .into_response();
+        return Json(serde_json::json!({
+            "ok": true,
+            "reloaded": false,
+            "validation": validation,
+        }))
+        .into_response();
     }
 
-    // 2-phase transactional hot reload (`E04`, `B15`):
-    // 1. Prepare candidate runtime (reusing live caches & stashed state).
+    // 2-phase transactional hot reload:
+    // 1. Prepare candidate runtime (preserving live caches & stateful health/ECS/pause stash).
     let prepared_rt = match state.manager.prepare_reload_locked(raw.clone()).await {
         Ok(p) => p,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
 
-    // 2. Validate & pre-bind any changed listeners BEFORE touching disk or live runtime.
+    // 2. Validate & pre-bind changed listeners BEFORE touching disk or live runtime.
     let prepared_listeners = match state
         .listeners
         .prepare_sync(&prepared_rt.runtime.config.listeners)
@@ -546,13 +545,16 @@ async fn put_config(
         );
     }
 
-    // 5. Atomically swap runtime & retire old tasks.
+    // 5. Refresh TLS certs on unchanged TLS listeners (zero-disconnect).
+    state.listeners.reload_tls_certs().await;
+
+    // 6. Atomically swap runtime & retire old background tasks.
     let st = state.manager.commit_reload_locked(prepared_rt).await;
     Json(serde_json::json!({
         "ok": true,
         "reloaded": true,
         "reload": st,
-        "graph": graph,
+        "validation": validation,
     }))
     .into_response()
 }
@@ -575,9 +577,9 @@ async fn validate_config(
         }
     };
     match state.manager.validate_raw(&raw) {
-        Ok((_cfg, graph)) => Json(serde_json::json!({
+        Ok((_cfg, validation)) => Json(serde_json::json!({
             "valid": true,
-            "dependency_graph": graph,
+            "validation": validation,
         })),
         Err(e) => Json(serde_json::json!({
             "valid": false,
@@ -623,6 +625,7 @@ async fn trigger_reload(State(state): State<Arc<ApiState>>) -> Response {
             format!("listener sync failed: {e}"),
         );
     }
+    state.listeners.reload_tls_certs().await;
     let st = state.manager.commit_reload_locked(prepared_rt).await;
     Json(serde_json::json!({ "ok": true, "reload": st })).into_response()
 }
@@ -635,12 +638,7 @@ async fn metrics(State(state): State<Arc<ApiState>>) -> Response {
     let rt = state.manager.current();
     let mut out = String::with_capacity(4096);
     rt.stats.render_prometheus(&mut out);
-    for act in rt.actions.values() {
-        act.collect_metrics(&mut out);
-    }
-    for rule in rt.rules.values() {
-        rule.collect_metrics(&mut out);
-    }
+    rt.engine.collect_metrics(&mut out);
     let mut resp = out.into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -667,7 +665,10 @@ async fn get_logs(
 
 async fn stream_logs(State(state): State<Arc<ApiState>>) -> Response {
     let Ok(permit) = state.sse_sem.clone().try_acquire_owned() else {
-        return json_err(StatusCode::TOO_MANY_REQUESTS, "too many concurrent SSE streams");
+        return json_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many concurrent SSE streams",
+        );
     };
     let rx = state.log_buffer.subscribe();
     let stream = stream::unfold((rx, permit), |(mut rx, permit)| async move {
@@ -697,26 +698,43 @@ struct DnsTestBody {
     #[serde(default = "default_a_qtype")]
     qtype: String,
     #[serde(default)]
-    entry: Option<String>,
+    workflow: Option<String>,
     #[serde(default)]
     client_ip: Option<String>,
+    #[serde(default)]
+    protocol: Option<String>,
 }
 fn default_a_qtype() -> String {
     "A".into()
 }
 
+fn parse_test_protocol(raw: Option<&str>) -> Protocol {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("tcp") => Protocol::Tcp,
+        Some("dot") => Protocol::Dot,
+        Some("doh") => Protocol::Doh,
+        Some("doh3") => Protocol::Doh3,
+        Some("doq") => Protocol::Doq,
+        _ => Protocol::Udp,
+    }
+}
+
 async fn dns_test(State(state): State<Arc<ApiState>>, Json(body): Json<DnsTestBody>) -> Response {
     let rt = state.manager.current();
-    let entry_tag = body
-        .entry
-        .or_else(|| rt.config.listeners.first().map(|l| l.entry.clone()))
+    let workflow_id = body
+        .workflow
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| rt.config.listeners.first().map(|l| l.workflow.clone()))
+        .or_else(|| rt.config.workflows.first().map(|w| w.id.clone()))
         .unwrap_or_else(|| "main".into());
-    let Some(entry) = rt.actions.get(&entry_tag) else {
+
+    if !rt.config.workflows.iter().any(|w| w.id == workflow_id) {
         return json_err(
             StatusCode::NOT_FOUND,
-            format!("entry action '{entry_tag}' not found"),
+            format!("workflow '{workflow_id}' not found"),
         );
-    };
+    }
+
     let qname = match parse_fqdn(&body.domain) {
         Ok(n) => n,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
@@ -737,18 +755,41 @@ async fn dns_test(State(state): State<Arc<ApiState>>, Json(body): Json<DnsTestBo
     let peer: SocketAddr = body
         .client_ip
         .as_deref()
-        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+        .and_then(|s| s.parse::<IpAddr>().ok())
         .map(|ip| SocketAddr::new(ip, 53000))
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 53000)));
-    let ingress = IngressMeta::simple("diagnostic", peer, Protocol::Udp);
+    let proto = parse_test_protocol(body.protocol.as_deref());
+    let ingress = IngressMeta::simple("diagnostic", peer, proto);
     let mut ctx = QueryContext::new(ingress, req.clone());
     ctx.trace_enabled = true;
+    if let Some(dev) = rt.stats.resolve_device_name(ctx.ingress.client_ip()) {
+        ctx.device_name = Some(Arc::from(dev.as_str()));
+    }
 
-    let res = entry.execute(&mut ctx, None).await;
+    let res = rt.engine.execute_workflow(&workflow_id, &mut ctx).await;
     let latency_ms = (ctx.started_at.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
 
     match res {
-        Ok(_) => {
+        Ok(()) => {
+            if ctx.drop_response {
+                return Json(serde_json::json!({
+                    "ok": true,
+                    "workflow": workflow_id,
+                    "dropped": true,
+                    "rcode": "DROP",
+                    "answers": [],
+                    "ips": [],
+                    "upstream": ctx.upstream_id.as_deref(),
+                    "route": ctx.route_label,
+                    "cache_hit": ctx.cache_hit,
+                    "blocked": ctx.blocked,
+                    "device_name": ctx.device_name.as_deref(),
+                    "ede_codes": [],
+                    "latency_ms": latency_ms,
+                    "trace": ctx.trace,
+                }))
+                .into_response();
+            }
             let mut resp = ctx.response.unwrap_or_else(|| {
                 rigel_proto::make_response(&req, rigel_proto::ResponseCode::NoError)
             });
@@ -767,14 +808,16 @@ async fn dns_test(State(state): State<Arc<ApiState>>, Json(body): Json<DnsTestBo
                 .collect();
             Json(serde_json::json!({
                 "ok": true,
-                "entry": entry_tag,
-                "rcode": resp.response_code().to_string(),
+                "workflow": workflow_id,
+                "dropped": false,
+                "rcode": rigel_proto::response_code_mnemonic(resp.response_code()),
                 "answers": answers,
                 "ips": extract_answer_ips(&resp).into_iter().map(|i| i.to_string()).collect::<Vec<_>>(),
-                "upstream": ctx.upstream_tag.as_deref(),
+                "upstream": ctx.upstream_id.as_deref(),
                 "route": ctx.route_label,
                 "cache_hit": ctx.cache_hit,
                 "blocked": ctx.blocked,
+                "device_name": ctx.device_name.as_deref(),
                 "ede_codes": get_ede_codes(&resp),
                 "latency_ms": latency_ms,
                 "trace": ctx.trace,
@@ -786,135 +829,21 @@ async fn dns_test(State(state): State<Arc<ApiState>>, Json(body): Json<DnsTestBo
 }
 
 // ============================================================================
-// Plugin runtime control endpoints
+// Resource & workflow runtime control endpoints
 // ============================================================================
 
-async fn list_plugins(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
-    let rt = state.manager.current();
-    let mut items = Vec::new();
-    for spec in &rt.config.plugins {
-        let status = rt
-            .actions
-            .get(&spec.tag)
-            .and_then(|a| a.status_json())
-            .or_else(|| {
-                rt.rules.get(&spec.tag).and_then(|r| {
-                    if let Some(ag) = r.as_any().downcast_ref::<AdGuardRulePlugin>() {
-                        Some(ag.summary())
-                    } else if let Some(cls) = r.as_any().downcast_ref::<DomainClassifierRule>() {
-                        Some(cls.summary())
-                    } else if let Some(dyn_s) = r.as_any().downcast_ref::<DynamicDomainSetRule>() {
-                        Some(serde_json::json!({ "entries": dyn_s.list().len() }))
-                    } else {
-                        None
-                    }
-                })
-            });
-        let category = if rt.rules.contains_key(&spec.tag) {
-            "rule"
-        } else {
-            "action"
-        };
-        items.push(serde_json::json!({
-            "tag": spec.tag,
-            "type": spec.plugin_type,
-            "category": category,
-            "args": spec.args,
-            "status": status,
-        }));
-    }
-    Json(serde_json::json!({ "plugins": items }))
-}
-
-async fn plugin_status(
+async fn upstream_egress_get(
     State(state): State<Arc<ApiState>>,
-    AxumPath(tag): AxumPath<String>,
+    AxumPath(id): AxumPath<String>,
 ) -> Response {
     let rt = state.manager.current();
-    if let Some(act) = rt.actions.get(&tag) {
-        return Json(serde_json::json!({
-            "tag": tag,
-            "type": act.plugin_type(),
-            "status": act.status_json(),
-        }))
-        .into_response();
-    }
-    if let Some(rule) = rt.rules.get(&tag) {
-        let status = if let Some(ag) = rule.as_any().downcast_ref::<AdGuardRulePlugin>() {
-            Some(ag.summary())
-        } else if let Some(cls) = rule.as_any().downcast_ref::<DomainClassifierRule>() {
-            Some(cls.summary())
-        } else {
-            None
-        };
-        return Json(serde_json::json!({
-            "tag": tag,
-            "type": rule.plugin_type(),
-            "status": status,
-        }))
-        .into_response();
-    }
-    json_err(StatusCode::NOT_FOUND, format!("plugin '{tag}' not found"))
-}
-
-async fn plugin_health_get(
-    State(state): State<Arc<ApiState>>,
-    AxumPath(tag): AxumPath<String>,
-) -> Response {
-    let rt = state.manager.current();
-    let Some(hf) = rt
-        .actions
-        .get(&tag)
-        .and_then(|a| a.as_any().downcast_ref::<HealthFallbackAction>())
-    else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            format!("health_fallback '{tag}' not found"),
-        );
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
     };
-    Json(hf.status()).into_response()
-}
-
-#[derive(Deserialize)]
-struct HealthModeBody {
-    mode: String,
-}
-
-async fn plugin_health_set(
-    State(state): State<Arc<ApiState>>,
-    AxumPath(tag): AxumPath<String>,
-    Json(body): Json<HealthModeBody>,
-) -> Response {
-    let rt = state.manager.current();
-    let Some(hf) = rt
-        .actions
-        .get(&tag)
-        .and_then(|a| a.as_any().downcast_ref::<HealthFallbackAction>())
-    else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            format!("health_fallback '{tag}' not found"),
-        );
+    let Some(up) = engine.resources.upstreams.get(&id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("upstream '{id}' not found"));
     };
-    match hf.set_mode(&body.mode) {
-        Ok(st) => Json(st).into_response(),
-        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
-    }
-}
-
-async fn plugin_egress_get(
-    State(state): State<Arc<ApiState>>,
-    AxumPath(tag): AxumPath<String>,
-) -> Response {
-    let rt = state.manager.current();
-    let Some(fwd) = rt
-        .actions
-        .get(&tag)
-        .and_then(|a| a.as_any().downcast_ref::<ForwardAction>())
-    else {
-        return json_err(StatusCode::NOT_FOUND, format!("forward '{tag}' not found"));
-    };
-    Json(fwd.egress_status()).into_response()
+    Json(up.egress_status()).into_response()
 }
 
 #[derive(Deserialize)]
@@ -922,41 +851,341 @@ struct EgressPostBody {
     #[serde(default)]
     action: Option<String>,
     #[serde(default)]
-    upstream_tag: Option<String>,
+    server_id: Option<String>,
     #[serde(default)]
-    cidr: Option<String>,
+    ip: Option<String>,
 }
 
-async fn plugin_egress_post(
+async fn upstream_egress_post(
     State(state): State<Arc<ApiState>>,
-    AxumPath(tag): AxumPath<String>,
+    AxumPath(id): AxumPath<String>,
     Json(body): Json<EgressPostBody>,
 ) -> Response {
     let rt = state.manager.current();
-    let Some(fwd) = rt
-        .actions
-        .get(&tag)
-        .and_then(|a| a.as_any().downcast_ref::<ForwardAction>())
-    else {
-        return json_err(StatusCode::NOT_FOUND, format!("forward '{tag}' not found"));
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
     };
-    if body.action.as_deref() == Some("refresh") {
-        return Json(fwd.trigger_egress_refresh().await).into_response();
+    let Some(up) = engine.resources.upstreams.get(&id).cloned() else {
+        return json_err(StatusCode::NOT_FOUND, format!("upstream '{id}' not found"));
+    };
+
+    if body.action.as_deref() == Some("refresh") || (body.server_id.is_none() && body.ip.is_none()) {
+        let status = up.trigger_egress_refresh().await;
+        return Json(serde_json::json!({ "ok": true, "egress": status })).into_response();
     }
-    if let (Some(u), Some(c)) = (body.upstream_tag.as_deref(), body.cidr.as_deref()) {
-        return match fwd.set_egress_override(u, c) {
-            Ok(st) => Json(serde_json::json!({ "ok": true, "item": st })).into_response(),
-            Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
-        };
+
+    let (Some(server_id), Some(ip)) = (body.server_id, body.ip) else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "provide either action='refresh' or both server_id and ip",
+        );
+    };
+    match up.set_egress_override(&server_id, &ip) {
+        Ok(st) => Json(serde_json::json!({ "ok": true, "state": st })).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
-    json_err(
-        StatusCode::BAD_REQUEST,
-        "specify { action: 'refresh' } or { upstream_tag, cidr }",
-    )
 }
 
 #[derive(Deserialize)]
-struct CacheListQuery {
+struct FailoverModeBody {
+    mode: String,
+}
+
+async fn workflow_node_failover(
+    State(state): State<Arc<ApiState>>,
+    AxumPath((wf, node)): AxumPath<(String, String)>,
+    Json(body): Json<FailoverModeBody>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    let key = format!("{wf}:{node}");
+    let Some(qh) = engine.resources.query_healths.get(&key) else {
+        return json_err(
+            StatusCode::NOT_FOUND,
+            format!("failover health tracker '{key}' not found"),
+        );
+    };
+    match qh.set_mode(&body.mode) {
+        Ok(status) => Json(serde_json::json!({ "ok": true, "status": status })).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct SyncBody {
+    #[serde(default)]
+    url: Option<String>,
+}
+
+async fn ruleset_sync(
+    State(state): State<Arc<ApiState>>,
+    AxumPath((kind, id)): AxumPath<(String, String)>,
+    body: Option<Json<SyncBody>>,
+) -> Response {
+    let filter_url = body.and_then(|b| b.0.url).filter(|s| !s.trim().is_empty());
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    match kind.as_str() {
+        "domain_set" | "domain_sets" => {
+            let Some(ds) = engine.resources.domain_sets.get(&id).cloned() else {
+                return json_err(StatusCode::NOT_FOUND, format!("domain_set '{id}' not found"));
+            };
+            let res = ds.sync_subscriptions(filter_url.as_deref()).await;
+            Json(serde_json::json!({ "ok": true, "result": res })).into_response()
+        }
+        "ip_set" | "ip_sets" => {
+            let Some(is) = engine.resources.ip_sets.get(&id).cloned() else {
+                return json_err(StatusCode::NOT_FOUND, format!("ip_set '{id}' not found"));
+            };
+            let res = is.sync_subscriptions(filter_url.as_deref()).await;
+            Json(serde_json::json!({ "ok": true, "result": res })).into_response()
+        }
+        "adblock" | "adblocks" => {
+            let Some(ab) = engine.resources.adblocks.get(&id).cloned() else {
+                return json_err(StatusCode::NOT_FOUND, format!("adblock '{id}' not found"));
+            };
+            let res = ab.sync_subscriptions(filter_url.as_deref()).await;
+            Json(serde_json::json!({ "ok": true, "result": res })).into_response()
+        }
+        _ => json_err(
+            StatusCode::BAD_REQUEST,
+            format!("unknown ruleset kind '{kind}' (expected domain_set, ip_set, or adblock)"),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct RulesetTestBody {
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default)]
+    ip: Option<String>,
+    #[serde(default)]
+    qtype: Option<String>,
+}
+
+async fn ruleset_test(
+    State(state): State<Arc<ApiState>>,
+    AxumPath((kind, id)): AxumPath<(String, String)>,
+    Json(body): Json<RulesetTestBody>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    match kind.as_str() {
+        "adblock" | "adblocks" => {
+            let Some(ab) = engine.resources.adblocks.get(&id) else {
+                return json_err(StatusCode::NOT_FOUND, format!("adblock '{id}' not found"));
+            };
+            let Some(domain) = body.domain.as_deref().filter(|s| !s.trim().is_empty()) else {
+                return json_err(StatusCode::BAD_REQUEST, "domain is required");
+            };
+            let qt = body
+                .qtype
+                .as_deref()
+                .and_then(|s| s.to_ascii_uppercase().parse::<RecordType>().ok());
+            let (matched, reason) = ab.evaluate(domain, qt);
+            Json(serde_json::json!({
+                "domain": domain,
+                "matched": matched,
+                "reason": reason,
+                "paused_remaining_secs": ab.paused_remaining_secs(),
+            }))
+            .into_response()
+        }
+        "domain_set" | "domain_sets" => {
+            let Some(ds) = engine.resources.domain_sets.get(&id) else {
+                return json_err(StatusCode::NOT_FOUND, format!("domain_set '{id}' not found"));
+            };
+            let Some(domain) = body.domain.as_deref().filter(|s| !s.trim().is_empty()) else {
+                return json_err(StatusCode::BAD_REQUEST, "domain is required");
+            };
+            if let Some((group, source, matched_rule)) = ds.classify(domain) {
+                return Json(serde_json::json!({
+                    "domain": domain,
+                    "group": group,
+                    "source": source,
+                    "rule": matched_rule,
+                }))
+                .into_response();
+            }
+            Json(serde_json::json!({
+                "domain": domain,
+                "matched": ds.matches(domain),
+            }))
+            .into_response()
+        }
+        "ip_set" | "ip_sets" => {
+            let Some(is) = engine.resources.ip_sets.get(&id) else {
+                return json_err(StatusCode::NOT_FOUND, format!("ip_set '{id}' not found"));
+            };
+            let Some(ip_str) = body.ip.as_deref().filter(|s| !s.trim().is_empty()) else {
+                return json_err(StatusCode::BAD_REQUEST, "ip is required");
+            };
+            let Ok(ip) = ip_str.trim().parse::<IpAddr>() else {
+                return json_err(StatusCode::BAD_REQUEST, format!("invalid IP '{ip_str}'"));
+            };
+            Json(serde_json::json!({
+                "ip": ip.to_string(),
+                "matched": is.contains(ip),
+                "asn": is.lookup_asn(ip),
+                "matches_target_asn": is.matches_target_asn(ip),
+            }))
+            .into_response()
+        }
+        _ => json_err(
+            StatusCode::BAD_REQUEST,
+            format!("unknown ruleset kind '{kind}'"),
+        ),
+    }
+}
+
+async fn domain_set_overrides_get(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    let Some(ds) = engine.resources.domain_sets.get(&id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("domain_set '{id}' not found"));
+    };
+    match ds.read_overrides() {
+        Ok(ov) => Json(ov).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn domain_set_overrides_put(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(ov): Json<ClassifierOverrides>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    let Some(ds) = engine.resources.domain_sets.get(&id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("domain_set '{id}' not found"));
+    };
+    match ds.save_overrides(ov) {
+        Ok(saved) => Json(saved).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn domain_set_learned_get(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    let Some(ds) = engine.resources.domain_sets.get(&id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("domain_set '{id}' not found"));
+    };
+    Json(serde_json::json!({ "items": ds.list_learned() })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct FlushBody {
+    #[serde(default)]
+    domain: Option<String>,
+}
+
+/// Validates optional flush domain:
+/// - `None` => full flush
+/// - `Some(non_empty)` => flush that specific domain
+/// - `Some("")` / whitespace-only => reject with 400 (prevents accidental full wipe)
+fn validate_flush_domain(domain: Option<String>) -> std::result::Result<Option<String>, &'static str> {
+    match domain {
+        None => Ok(None),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Err("domain cannot be empty string; omit domain to flush all entries")
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+    }
+}
+
+async fn domain_set_learned_clear(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<FlushBody>>,
+) -> Response {
+    let domain = match validate_flush_domain(body.and_then(|b| b.0.domain)) {
+        Ok(d) => d,
+        Err(msg) => return json_err(StatusCode::BAD_REQUEST, msg),
+    };
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    let Some(ds) = engine.resources.domain_sets.get(&id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("domain_set '{id}' not found"));
+    };
+    let cleared = ds.clear_learned(domain.as_deref());
+    Json(serde_json::json!({ "ok": true, "cleared": cleared })).into_response()
+}
+
+#[derive(Deserialize)]
+struct PauseBody {
+    /// Duration in seconds; `0` resumes adblock immediately.
+    duration_secs: u64,
+}
+
+async fn adblock_pause(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<PauseBody>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    let Some(ab) = engine.resources.adblocks.get(&id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("adblock '{id}' not found"));
+    };
+    let until_ms = ab.pause(body.duration_secs);
+    Json(serde_json::json!({
+        "ok": true,
+        "id": id,
+        "paused_until_ms": until_ms,
+        "paused_remaining_secs": ab.paused_remaining_secs(),
+    }))
+    .into_response()
+}
+
+async fn local_dns_devices(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    let Some(ld) = engine.resources.local_dns.get(&id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("local_dns '{id}' not found"));
+    };
+    Json(serde_json::json!({
+        "id": id,
+        "items": ld.list_devices(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct CacheEntriesQuery {
     #[serde(default = "default_cache_limit")]
     limit: usize,
     #[serde(default)]
@@ -966,172 +1195,170 @@ fn default_cache_limit() -> usize {
     100
 }
 
-async fn plugin_cache_get(
+async fn cache_entries(
     State(state): State<Arc<ApiState>>,
-    AxumPath(tag): AxumPath<String>,
-    AxumQuery(q): AxumQuery<CacheListQuery>,
+    AxumPath(id): AxumPath<String>,
+    AxumQuery(q): AxumQuery<CacheEntriesQuery>,
 ) -> Response {
     let rt = state.manager.current();
-    if let Some(cache) = rt
-        .actions
-        .get(&tag)
-        .and_then(|a| a.as_any().downcast_ref::<CacheAction>())
-    {
-        return Json(serde_json::json!({
-            "stats": cache.stats(),
-            "entries": cache.list_entries(q.limit, q.filter.as_deref()),
-        }))
-        .into_response();
-    }
-    if let Some(sel) = rt
-        .actions
-        .get(&tag)
-        .and_then(|a| a.as_any().downcast_ref::<IpSelectorAction>())
-    {
-        return Json(serde_json::json!({
-            "stats": sel.stats(),
-            "entries": sel.list_cache(q.limit),
-        }))
-        .into_response();
-    }
-    json_err(
-        StatusCode::NOT_FOUND,
-        format!("cache/selector '{tag}' not found"),
-    )
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    let Some(cache) = engine.resources.caches.get(&id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("cache '{id}' not found"));
+    };
+    let items = cache.list_entries(q.limit.min(2000), q.filter.as_deref());
+    Json(serde_json::json!({
+        "stats": cache.stats_json(),
+        "items": items,
+    }))
+    .into_response()
 }
 
-#[derive(Deserialize, Default)]
-struct FlushBody {
-    #[serde(default)]
-    domain: Option<String>,
-}
-
-async fn plugin_cache_flush(
+async fn cache_flush(
     State(state): State<Arc<ApiState>>,
-    AxumPath(tag): AxumPath<String>,
+    AxumPath(id): AxumPath<String>,
     body: Option<Json<FlushBody>>,
 ) -> Response {
-    let domain = body.and_then(|b| b.0.domain);
-    // Reject explicit empty/whitespace domain string so callers never accidentally wipe the whole cache (`H03`).
-    if let Some(ref d) = domain
-        && d.trim().is_empty()
-    {
-        return json_err(
-            StatusCode::BAD_REQUEST,
-            "domain cannot be empty; omit domain field to flush all entries",
-        );
-    }
-
+    let domain = match validate_flush_domain(body.and_then(|b| b.0.domain)) {
+        Ok(d) => d,
+        Err(msg) => return json_err(StatusCode::BAD_REQUEST, msg),
+    };
     let rt = state.manager.current();
-    if let Some(cache) = rt
-        .actions
-        .get(&tag)
-        .and_then(|a| a.as_any().downcast_ref::<CacheAction>())
-    {
-        let cleared = match domain.as_deref() {
-            Some(d) => cache.flush_domain(d),
-            None => cache.flush_all(),
-        };
-        return Json(serde_json::json!({ "ok": true, "cleared": cleared })).into_response();
-    }
-    if let Some(sel) = rt
-        .actions
-        .get(&tag)
-        .and_then(|a| a.as_any().downcast_ref::<IpSelectorAction>())
-    {
-        let cleared = sel.flush_cache();
-        return Json(serde_json::json!({ "ok": true, "cleared": cleared })).into_response();
-    }
-    json_err(
-        StatusCode::NOT_FOUND,
-        format!("cache/selector '{tag}' not found"),
-    )
-}
-
-async fn plugin_stats(
-    State(state): State<Arc<ApiState>>,
-    AxumPath(tag): AxumPath<String>,
-) -> Response {
-    let rt = state.manager.current();
-    if let Some(act) = rt.actions.get(&tag) {
-        if let Some(s) = act.status_json() {
-            return Json(s).into_response();
-        }
-        return Json(serde_json::json!({ "tag": tag, "type": act.plugin_type() })).into_response();
-    }
-    if let Some(rule) = rt.rules.get(&tag) {
-        if let Some(ag) = rule.as_any().downcast_ref::<AdGuardRulePlugin>() {
-            return Json(ag.summary()).into_response();
-        }
-        if let Some(cls) = rule.as_any().downcast_ref::<DomainClassifierRule>() {
-            return Json(cls.summary()).into_response();
-        }
-    }
-    json_err(StatusCode::NOT_FOUND, format!("plugin '{tag}' not found"))
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    let Some(cache) = engine.resources.caches.get(&id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("cache '{id}' not found"));
+    };
+    let removed = match domain {
+        Some(d) => cache.flush_domain(&d),
+        None => cache.flush_all(),
+    };
+    Json(serde_json::json!({ "ok": true, "removed": removed })).into_response()
 }
 
 #[derive(Deserialize)]
-struct RecordsQuery {
-    #[serde(default = "default_rec_limit")]
+struct LimitQuery {
+    #[serde(default = "default_cache_limit")]
     limit: usize,
+}
+
+async fn optimizer_probes(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(id): AxumPath<String>,
+    AxumQuery(q): AxumQuery<LimitQuery>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    let Some(opt) = engine.resources.optimizers.get(&id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("optimizer '{id}' not found"));
+    };
+    Json(serde_json::json!({
+        "stats": opt.stats_json(),
+        "items": opt.list_probes(q.limit.min(2000)),
+    }))
+    .into_response()
+}
+
+async fn optimizer_flush(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    let Some(opt) = engine.resources.optimizers.get(&id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("optimizer '{id}' not found"));
+    };
+    let removed = opt.flush();
+    Json(serde_json::json!({ "ok": true, "removed": removed })).into_response()
+}
+
+#[derive(Deserialize)]
+struct LogRecordsQuery {
+    #[serde(default = "default_source_memory")]
+    source: String,
+    #[serde(default = "default_records_limit")]
+    limit: usize,
+    #[serde(default)]
+    cursor_id: Option<u64>,
+    #[serde(default)]
+    since: Option<String>,
+    #[serde(default)]
+    until: Option<String>,
     #[serde(default)]
     domain: Option<String>,
     #[serde(default)]
     client: Option<String>,
     #[serde(default)]
+    qtype: Option<String>,
+    #[serde(default)]
+    rcode: Option<String>,
+    #[serde(default)]
     only_blocked: bool,
 }
-fn default_rec_limit() -> usize {
-    200
+fn default_source_memory() -> String {
+    "memory".into()
+}
+fn default_records_limit() -> usize {
+    100
 }
 
-async fn plugin_records(
+async fn log_store_records(
     State(state): State<Arc<ApiState>>,
-    AxumPath(tag): AxumPath<String>,
-    AxumQuery(q): AxumQuery<RecordsQuery>,
+    AxumPath(id): AxumPath<String>,
+    AxumQuery(q): AxumQuery<LogRecordsQuery>,
 ) -> Response {
     let rt = state.manager.current();
-    let Some(rec) = rt
-        .actions
-        .get(&tag)
-        .and_then(|a| a.as_any().downcast_ref::<QueryRecorderAction>())
-    else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            format!("query_recorder '{tag}' not found"),
-        );
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
     };
-    Json(serde_json::json!({
-        "status": rec.status(),
-        "items": rec.recent(q.limit, q.domain.as_deref(), q.client.as_deref(), q.only_blocked),
-    }))
-    .into_response()
+    let Some(store) = engine.resources.log_stores.get(&id).cloned() else {
+        return json_err(StatusCode::NOT_FOUND, format!("log_store '{id}' not found"));
+    };
+    let filter = RecordQueryFilter {
+        source: q.source,
+        limit: q.limit.clamp(1, 500),
+        cursor_id: q.cursor_id,
+        since: q.since,
+        until: q.until,
+        domain: q.domain,
+        client: q.client,
+        qtype: q.qtype,
+        rcode: q.rcode,
+        only_blocked: q.only_blocked,
+    };
+    let page = store.query_records(filter).await;
+    Json(page).into_response()
 }
 
-async fn plugin_records_stream(
+async fn log_store_stream(
     State(state): State<Arc<ApiState>>,
-    AxumPath(tag): AxumPath<String>,
+    AxumPath(id): AxumPath<String>,
 ) -> Response {
     let Ok(permit) = state.sse_sem.clone().try_acquire_owned() else {
-        return json_err(StatusCode::TOO_MANY_REQUESTS, "too many concurrent SSE streams");
-    };
-    let rt = state.manager.current();
-    let Some(rec) = rt
-        .actions
-        .get(&tag)
-        .and_then(|a| a.as_any().downcast_ref::<QueryRecorderAction>())
-    else {
         return json_err(
-            StatusCode::NOT_FOUND,
-            format!("query_recorder '{tag}' not found"),
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many concurrent SSE streams",
         );
     };
-    let rx = rec.subscribe();
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    let Some(store) = engine.resources.log_stores.get(&id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("log_store '{id}' not found"));
+    };
+    let rx = store.subscribe();
     let stream = stream::unfold((rx, permit), |(mut rx, permit)| async move {
         match rx.recv().await {
-            Ok(record) => {
-                let data = serde_json::to_string(&*record).unwrap_or_default();
-                let ev = Event::default().event("record").data(data);
+            Ok(rec) => {
+                let data = serde_json::to_string(&*rec).unwrap_or_default();
+                let ev = Event::default().event("query").data(data);
                 Some((Ok::<Event, Infallible>(ev), (rx, permit)))
             }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
@@ -1148,183 +1375,8 @@ async fn plugin_records_stream(
         .into_response()
 }
 
-async fn plugin_subscriptions(
-    State(state): State<Arc<ApiState>>,
-    AxumPath(tag): AxumPath<String>,
-) -> Response {
-    let rt = state.manager.current();
-    let Some(ag) = rt
-        .rules
-        .get(&tag)
-        .and_then(|r| r.as_any().downcast_ref::<AdGuardRulePlugin>())
-    else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            format!("adguard_rule '{tag}' not found"),
-        );
-    };
-    Json(serde_json::json!({
-        "summary": ag.summary(),
-        "subscriptions": ag.subscriptions_view(),
-    }))
-    .into_response()
-}
-
-#[derive(Deserialize, Default)]
-struct SyncBody {
-    #[serde(default)]
-    url: Option<String>,
-}
-
-async fn plugin_sync(
-    State(state): State<Arc<ApiState>>,
-    AxumPath(tag): AxumPath<String>,
-    body: Option<Json<SyncBody>>,
-) -> Response {
-    let url = body.and_then(|b| b.0.url);
-    let rt = state.manager.current();
-    let Some(ag) = rt
-        .rules
-        .get(&tag)
-        .and_then(|r| r.as_any().downcast_ref::<AdGuardRulePlugin>())
-    else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            format!("adguard_rule '{tag}' not found"),
-        );
-    };
-    Json(ag.sync_subscriptions(url.as_deref()).await).into_response()
-}
-
-#[derive(Deserialize)]
-struct RuleTestBody {
-    domain: String,
-    #[serde(default)]
-    qtype: Option<String>,
-}
-
-async fn plugin_rule_test(
-    State(state): State<Arc<ApiState>>,
-    AxumPath(tag): AxumPath<String>,
-    Json(body): Json<RuleTestBody>,
-) -> Response {
-    let rt = state.manager.current();
-    let Some(rule) = rt.rules.get(&tag) else {
-        return json_err(StatusCode::NOT_FOUND, format!("rule '{tag}' not found"));
-    };
-    if let Some(ag) = rule.as_any().downcast_ref::<AdGuardRulePlugin>() {
-        let qt = body
-            .qtype
-            .as_deref()
-            .and_then(|s| s.to_ascii_uppercase().parse::<RecordType>().ok());
-        let (matched, reason) = ag.evaluate(&body.domain, qt);
-        return Json(serde_json::json!({
-            "domain": body.domain,
-            "matched": matched,
-            "reason": reason,
-        }))
-        .into_response();
-    }
-    if let Some((group, source, matched_rule)) = rule.classify_group(&body.domain) {
-        return Json(serde_json::json!({
-            "domain": body.domain,
-            "group": if group == 2 { "foreign" } else { "cn" },
-            "source": source,
-            "rule": matched_rule,
-        }))
-        .into_response();
-    }
-    Json(serde_json::json!({
-        "domain": body.domain,
-        "matched": rule.matches_domain(&body.domain),
-    }))
-    .into_response()
-}
-
-async fn plugin_overrides_get(
-    State(state): State<Arc<ApiState>>,
-    AxumPath(tag): AxumPath<String>,
-) -> Response {
-    let rt = state.manager.current();
-    let Some(cls) = rt
-        .rules
-        .get(&tag)
-        .and_then(|r| r.as_any().downcast_ref::<DomainClassifierRule>())
-    else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            format!("domain_classifier '{tag}' not found"),
-        );
-    };
-    match cls.read_overrides() {
-        Ok(ov) => Json(ov).into_response(),
-        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
-}
-
-async fn plugin_overrides_put(
-    State(state): State<Arc<ApiState>>,
-    AxumPath(tag): AxumPath<String>,
-    Json(ov): Json<ClassifierOverrides>,
-) -> Response {
-    let rt = state.manager.current();
-    let Some(cls) = rt
-        .rules
-        .get(&tag)
-        .and_then(|r| r.as_any().downcast_ref::<DomainClassifierRule>())
-    else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            format!("domain_classifier '{tag}' not found"),
-        );
-    };
-    match cls.save_overrides(ov) {
-        Ok(saved) => Json(saved).into_response(),
-        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
-    }
-}
-
-async fn plugin_learned_get(
-    State(state): State<Arc<ApiState>>,
-    AxumPath(tag): AxumPath<String>,
-) -> Response {
-    let rt = state.manager.current();
-    let Some(dyn_set) = rt
-        .rules
-        .get(&tag)
-        .and_then(|r| r.as_any().downcast_ref::<DynamicDomainSetRule>())
-    else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            format!("dynamic_domain_set '{tag}' not found"),
-        );
-    };
-    Json(serde_json::json!({ "items": dyn_set.list() })).into_response()
-}
-
-async fn plugin_learned_clear(
-    State(state): State<Arc<ApiState>>,
-    AxumPath(tag): AxumPath<String>,
-    body: Option<Json<FlushBody>>,
-) -> Response {
-    let domain = body.and_then(|b| b.0.domain);
-    let rt = state.manager.current();
-    let Some(dyn_set) = rt
-        .rules
-        .get(&tag)
-        .and_then(|r| r.as_any().downcast_ref::<DynamicDomainSetRule>())
-    else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            format!("dynamic_domain_set '{tag}' not found"),
-        );
-    };
-    let cleared = dyn_set.clear(domain.as_deref());
-    Json(serde_json::json!({ "ok": true, "cleared": cleared })).into_response()
-}
-
 // ============================================================================
-// Embedded & hardened optional disk-override WebUI serving (`A02`)
+// Embedded & hardened optional disk-override WebUI serving
 // ============================================================================
 
 fn sanitize_relative_path(raw: &str) -> Option<PathBuf> {
@@ -1355,7 +1407,6 @@ async fn serve_webui(State(state): State<Arc<ApiState>>, uri: axum::http::Uri) -
     };
     let safe_rel_str = safe_rel.to_string_lossy();
 
-    // Optional disk webui_root override for development (strictly confined via canonicalize).
     let disk_root = state
         .manager
         .current()
@@ -1369,11 +1420,15 @@ async fn serve_webui(State(state): State<Arc<ApiState>>, uri: axum::http::Uri) -
         if let Ok(root_canon) = tokio::fs::canonicalize(&root).await {
             let candidate = root_canon.join(&safe_rel);
             let target = match tokio::fs::canonicalize(&candidate).await {
-                Ok(c) if c.starts_with(&root_canon) && c.is_file() => Some((safe_rel_str.as_ref(), c)),
+                Ok(c) if c.starts_with(&root_canon) && c.is_file() => {
+                    Some((safe_rel_str.as_ref(), c))
+                }
                 _ => {
                     let idx = root_canon.join("index.html");
                     match tokio::fs::canonicalize(&idx).await {
-                        Ok(c) if c.starts_with(&root_canon) && c.is_file() => Some(("index.html", c)),
+                        Ok(c) if c.starts_with(&root_canon) && c.is_file() => {
+                            Some(("index.html", c))
+                        }
                         _ => None,
                     }
                 }
@@ -1428,6 +1483,8 @@ fn guess_mime(path: &str) -> &'static str {
         "font/woff2"
     } else if lower.ends_with(".woff") {
         "font/woff"
+    } else if lower.ends_with(".ttf") {
+        "font/ttf"
     } else if lower.ends_with(".png") {
         "image/png"
     } else if lower.ends_with(".ico") {
@@ -1461,5 +1518,16 @@ mod tests {
         assert!(ct_eq_str("admin", "admin"));
         assert!(!ct_eq_str("admin", "admin2"));
         assert!(!ct_eq_str("", "x"));
+    }
+
+    #[test]
+    fn flush_domain_rejects_empty_string_and_allows_none_or_domain() {
+        assert_eq!(validate_flush_domain(None), Ok(None));
+        assert_eq!(
+            validate_flush_domain(Some("example.com".into())),
+            Ok(Some("example.com".into()))
+        );
+        assert!(validate_flush_domain(Some("".into())).is_err());
+        assert!(validate_flush_domain(Some("   ".into())).is_err());
     }
 }

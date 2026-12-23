@@ -4,13 +4,13 @@ members = [
     "crates/rigel-proto",
     "crates/rigel-core",
     "crates/rigel-net",
-    "crates/rigel-plugins",
+    "crates/rigel-engine",
     "crates/rigel-api",
     "crates/rigel",
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Alniyata <alniyata-firefly@users.noreply.github.com>"]
@@ -36,6 +36,7 @@ hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 ipnet = { version = "2.12", features = ["serde"] }
 libc = "0.2"
+maxminddb = "0.24"
 quinn = { version = "0.11", default-features = false, features = ["bloom", "log", "runtime-tokio", "rustls-ring"] }
 rand = "0.10"
 regex = "1.12"

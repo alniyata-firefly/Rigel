@@ -22,11 +22,11 @@ use thiserror::Error;
 pub use hickory_proto::op::{Edns, Header, Message, MessageType, OpCode, Query, ResponseCode};
 pub use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsCode, EdnsOption};
 pub use hickory_proto::rr::rdata::svcb::{SvcParamKey, SvcParamValue, SVCB};
-pub use hickory_proto::rr::rdata::{A, AAAA, CNAME, HTTPS, MX, NS, PTR, SOA, SRV, TXT};
+pub use hickory_proto::rr::rdata::{A, AAAA, CAA, CNAME, HTTPS, MX, NS, PTR, SOA, SRV, TXT};
 pub use hickory_proto::rr::{DNSClass, LowerName, Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable, BinEncoder};
 
-pub use ip_table::{IpPrefixTable, canonicalize_ip, canonicalize_net, mask_ip};
+pub use ip_table::{IpPrefixTable, IpPrefixValueTable, canonicalize_ip, canonicalize_net, mask_ip};
 pub use wire::{
     WireCacheBlob, WireHeader, append_minimal_opt_wire, apply_edns_padding_468,
     build_minimal_header_response, index_wire_response, inspect_wire_header,
@@ -1471,6 +1471,235 @@ pub fn strip_svcb_params(msg: &mut Message, keys: &[SvcParamKey]) -> usize {
     removed
 }
 
+/// Parse a DNS record type name or numeric code (`A`, `AAAA`, `HTTPS`, `65`, etc.).
+pub fn parse_record_type(raw: &str) -> Result<RecordType, ProtoError> {
+    let t = raw.trim();
+    if let Ok(n) = t.parse::<u16>() {
+        return Ok(RecordType::from(n));
+    }
+    t.to_ascii_uppercase()
+        .parse::<RecordType>()
+        .map_err(|_| ProtoError::InvalidName(format!("unknown record type '{t}'")))
+}
+
+/// Canonical uppercase DNS RCODE mnemonic (`NOERROR`, `NXDOMAIN`, `REFUSED`, `SERVFAIL`, etc.).
+pub fn response_code_mnemonic(code: ResponseCode) -> String {
+    match code {
+        ResponseCode::NoError => "NOERROR".into(),
+        ResponseCode::FormErr => "FORMERR".into(),
+        ResponseCode::ServFail => "SERVFAIL".into(),
+        ResponseCode::NXDomain => "NXDOMAIN".into(),
+        ResponseCode::NotImp => "NOTIMP".into(),
+        ResponseCode::Refused => "REFUSED".into(),
+        ResponseCode::YXDomain => "YXDOMAIN".into(),
+        ResponseCode::YXRRSet => "YXRRSET".into(),
+        ResponseCode::NXRRSet => "NXRRSET".into(),
+        ResponseCode::NotAuth => "NOTAUTH".into(),
+        ResponseCode::NotZone => "NOTZONE".into(),
+        ResponseCode::BADVERS => "BADVERS".into(),
+        other => format!("RCODE{}", u16::from(other)),
+    }
+}
+
+/// Parse a DNS response code name or numeric code (`NOERROR`, `NXDOMAIN`, `REFUSED`, etc.).
+pub fn parse_response_code(raw: &str) -> Result<ResponseCode, ProtoError> {
+    let s = raw.trim();
+    if let Ok(n) = s.parse::<u16>() {
+        if n > 4095 {
+            return Err(ProtoError::InvalidName(format!("rcode '{n}' out of range")));
+        }
+        return Ok(ResponseCode::from(((n >> 4) & 0xff) as u8, (n & 0x0f) as u8));
+    }
+    Ok(match s.to_ascii_uppercase().as_str() {
+        "NOERROR" => ResponseCode::NoError,
+        "FORMERR" => ResponseCode::FormErr,
+        "SERVFAIL" => ResponseCode::ServFail,
+        "NXDOMAIN" => ResponseCode::NXDomain,
+        "NOTIMP" => ResponseCode::NotImp,
+        "REFUSED" => ResponseCode::Refused,
+        "YXDOMAIN" => ResponseCode::YXDomain,
+        "BADVERS" => ResponseCode::BADVERS,
+        other => return Err(ProtoError::InvalidName(format!("unknown rcode '{other}'"))),
+    })
+}
+
+/// Construct structured `RData` from a record type and human-readable value string.
+/// Supports `A`, `AAAA`, `CNAME`, `PTR`, `TXT`, `MX` (`pref host`), `SRV` (`prio weight port target`),
+/// `CAA` (`flags tag value`), and `HTTPS`/`SVCB` (`prio target [alpn=h2,h3] [ipv4hint=...] [ipv6hint=...]`).
+pub fn build_static_rdata(rtype: RecordType, value: &str) -> Result<RData, ProtoError> {
+    let val = value.trim();
+    match rtype {
+        RecordType::A => {
+            let ip: Ipv4Addr = val
+                .parse()
+                .map_err(|_| ProtoError::InvalidName(format!("invalid A IP '{val}'")))?;
+            Ok(RData::A(A(ip)))
+        }
+        RecordType::AAAA => {
+            let ip: Ipv6Addr = val
+                .parse()
+                .map_err(|_| ProtoError::InvalidName(format!("invalid AAAA IP '{val}'")))?;
+            Ok(RData::AAAA(AAAA(ip)))
+        }
+        RecordType::CNAME => Ok(RData::CNAME(CNAME(parse_fqdn(val)?))),
+        RecordType::PTR => Ok(RData::PTR(PTR(parse_fqdn(val)?))),
+        RecordType::TXT => Ok(RData::TXT(TXT::new(vec![val.to_string()]))),
+        RecordType::MX => {
+            let mut parts = val.split_whitespace();
+            let pref: u16 = parts
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| ProtoError::InvalidName(format!("invalid MX preference in '{val}'")))?;
+            let host = parts
+                .next()
+                .ok_or_else(|| ProtoError::InvalidName(format!("missing MX exchange in '{val}'")))?;
+            Ok(RData::MX(MX::new(pref, parse_fqdn(host)?)))
+        }
+        RecordType::SRV => {
+            let parts: Vec<&str> = val.split_whitespace().collect();
+            if parts.len() != 4 {
+                return Err(ProtoError::InvalidName(format!(
+                    "SRV expects 'priority weight port target', got '{val}'"
+                )));
+            }
+            let prio: u16 = parts[0]
+                .parse()
+                .map_err(|_| ProtoError::InvalidName(format!("invalid SRV priority '{}'", parts[0])))?;
+            let weight: u16 = parts[1]
+                .parse()
+                .map_err(|_| ProtoError::InvalidName(format!("invalid SRV weight '{}'", parts[1])))?;
+            let port: u16 = parts[2]
+                .parse()
+                .map_err(|_| ProtoError::InvalidName(format!("invalid SRV port '{}'", parts[2])))?;
+            let target = parse_fqdn(parts[3])?;
+            Ok(RData::SRV(SRV::new(prio, weight, port, target)))
+        }
+        RecordType::CAA => {
+            let mut parts = val.splitn(3, char::is_whitespace);
+            let flags: u8 = parts
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| ProtoError::InvalidName(format!("invalid CAA flags in '{val}'")))?;
+            let tag_s = parts
+                .next()
+                .ok_or_else(|| ProtoError::InvalidName(format!("missing CAA tag in '{val}'")))?;
+            let rest = parts
+                .next()
+                .map(|s| s.trim().trim_matches('"'))
+                .ok_or_else(|| ProtoError::InvalidName(format!("missing CAA value in '{val}'")))?;
+            let critical = (flags & 0x80) != 0;
+            let caa = match tag_s.to_ascii_lowercase().as_str() {
+                "issue" => {
+                    let name = if rest.is_empty() || rest == ";" {
+                        None
+                    } else {
+                        Some(parse_fqdn(rest)?)
+                    };
+                    CAA::new_issue(critical, name, Vec::new())
+                }
+                "issuewild" => {
+                    let name = if rest.is_empty() || rest == ";" {
+                        None
+                    } else {
+                        Some(parse_fqdn(rest)?)
+                    };
+                    CAA::new_issuewild(critical, name, Vec::new())
+                }
+                "iodef" => {
+                    let url = rest
+                        .parse()
+                        .map_err(|_| ProtoError::InvalidName(format!("invalid CAA iodef '{rest}'")))?;
+                    CAA::new_iodef(critical, url)
+                }
+                _ => {
+                    return Err(ProtoError::InvalidName(format!(
+                        "unsupported CAA tag '{tag_s}'"
+                    )));
+                }
+            };
+            Ok(RData::CAA(caa))
+        }
+        RecordType::HTTPS | RecordType::SVCB => {
+            let parts: Vec<&str> = val.split_whitespace().collect();
+            if parts.len() < 2 {
+                return Err(ProtoError::InvalidName(format!(
+                    "HTTPS/SVCB expects 'priority target [params...]', got '{val}'"
+                )));
+            }
+            let prio: u16 = parts[0]
+                .parse()
+                .map_err(|_| ProtoError::InvalidName(format!("invalid SVCB priority '{}'", parts[0])))?;
+            let target = if parts[1] == "." {
+                Name::root()
+            } else {
+                parse_fqdn(parts[1])?
+            };
+            let mut params: Vec<(SvcParamKey, SvcParamValue)> = Vec::new();
+            for tok in &parts[2..] {
+                let Some((k_s, v_s)) = tok.split_once('=') else {
+                    if tok.eq_ignore_ascii_case("no-default-alpn") {
+                        params.push((SvcParamKey::NoDefaultAlpn, SvcParamValue::NoDefaultAlpn));
+                    }
+                    continue;
+                };
+                let v_clean = v_s.trim_matches('"');
+                match k_s.to_ascii_lowercase().as_str() {
+                    "alpn" => {
+                        let list = v_clean
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        params.push((
+                            SvcParamKey::Alpn,
+                            SvcParamValue::Alpn(hickory_proto::rr::rdata::svcb::Alpn(list)),
+                        ));
+                    }
+                    "port" => {
+                        if let Ok(p) = v_clean.parse::<u16>() {
+                            params.push((SvcParamKey::Port, SvcParamValue::Port(p)));
+                        }
+                    }
+                    "ipv4hint" => {
+                        let ips: Vec<A> = v_clean
+                            .split(',')
+                            .filter_map(|s| s.trim().parse::<Ipv4Addr>().ok().map(A))
+                            .collect();
+                        if !ips.is_empty() {
+                            params.push((
+                                SvcParamKey::Ipv4Hint,
+                                SvcParamValue::Ipv4Hint(hickory_proto::rr::rdata::svcb::IpHint(ips)),
+                            ));
+                        }
+                    }
+                    "ipv6hint" => {
+                        let ips: Vec<AAAA> = v_clean
+                            .split(',')
+                            .filter_map(|s| s.trim().parse::<Ipv6Addr>().ok().map(AAAA))
+                            .collect();
+                        if !ips.is_empty() {
+                            params.push((
+                                SvcParamKey::Ipv6Hint,
+                                SvcParamValue::Ipv6Hint(hickory_proto::rr::rdata::svcb::IpHint(ips)),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let svcb = SVCB::new(prio, target, params);
+            if rtype == RecordType::HTTPS {
+                Ok(RData::HTTPS(HTTPS(svcb)))
+            } else {
+                Ok(RData::SVCB(svcb))
+            }
+        }
+        other => Err(ProtoError::InvalidName(format!(
+            "static RR synthesis not supported for record type '{other}'"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1602,8 +1831,8 @@ mod tests {
             "2001:db8::/32".into(),
         ])
         .unwrap();
-        assert!(table.contains("10.0.2.1".parse().unwrap()));
-        assert!(table.contains("::ffff:10.0.2.1".parse().unwrap()));
+        assert!(table.contains("10.250.0.1".parse().unwrap()));
+        assert!(table.contains("::ffff:10.250.0.1".parse().unwrap()));
         assert!(table.contains("192.168.1.42".parse().unwrap()));
         assert!(table.contains("2001:db8::1".parse().unwrap()));
         assert!(!table.contains("8.8.8.8".parse().unwrap()));
@@ -1644,7 +1873,49 @@ mod tests {
         assert_eq!(classify_ip("2002:0a00:0001::1".parse().unwrap()), IpClass::Private);
         assert_eq!(classify_ip("2001::1".parse().unwrap()), IpClass::Bogon);
         assert_eq!(classify_ip("3fff::1".parse().unwrap()), IpClass::Documentation);
-        assert_eq!(classify_ip("64:ff9b::10.0.2.1".parse().unwrap()), IpClass::Private);
+        assert_eq!(classify_ip("64:ff9b::10.250.0.1".parse().unwrap()), IpClass::Private);
         assert_eq!(classify_ip("64:ff9b::1.1.1.1".parse().unwrap()), IpClass::Nat64);
+    }
+
+    #[test]
+    fn ip_prefix_value_table_supports_nested_lpm_v4_and_v6() {
+        let table = IpPrefixValueTable::from_entries([
+            ("1.0.0.0/8".parse().unwrap(), 100u32),
+            ("1.1.1.0/24".parse().unwrap(), 13335u32),
+            ("1.1.1.1/32".parse().unwrap(), 99999u32),
+            ("2001:db8::/32".parse().unwrap(), 64500u32),
+            ("2001:db8:1::/48".parse().unwrap(), 64501u32),
+        ]);
+        assert_eq!(table.lookup("1.1.1.1".parse().unwrap()), Some(&99999));
+        assert_eq!(table.lookup("1.1.1.2".parse().unwrap()), Some(&13335));
+        assert_eq!(table.lookup("1.2.3.4".parse().unwrap()), Some(&100));
+        assert_eq!(table.lookup("8.8.8.8".parse().unwrap()), None);
+        assert_eq!(table.lookup("2001:db8:1::5".parse().unwrap()), Some(&64501));
+        assert_eq!(table.lookup("2001:db8:2::5".parse().unwrap()), Some(&64500));
+        assert_eq!(table.lookup("::ffff:1.1.1.2".parse().unwrap()), Some(&13335));
+    }
+
+    #[test]
+    fn static_rdata_synthesizes_srv_mx_caa_https() {
+        assert!(matches!(
+            build_static_rdata(RecordType::MX, "10 mail.example.com").unwrap(),
+            RData::MX(_)
+        ));
+        assert!(matches!(
+            build_static_rdata(RecordType::SRV, "10 5 443 svc.example.com").unwrap(),
+            RData::SRV(_)
+        ));
+        assert!(matches!(
+            build_static_rdata(RecordType::CAA, "0 issue letsencrypt.org").unwrap(),
+            RData::CAA(_)
+        ));
+        assert!(matches!(
+            build_static_rdata(
+                RecordType::HTTPS,
+                "1 . alpn=h2,h3 ipv4hint=192.0.2.1 ipv6hint=2001:db8::1"
+            )
+            .unwrap(),
+            RData::HTTPS(_)
+        ));
     }
 }

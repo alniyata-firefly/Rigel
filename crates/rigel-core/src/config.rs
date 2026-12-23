@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -6,8 +7,12 @@ use sha2::{Digest, Sha256};
 use crate::context::Protocol;
 use crate::error::{Result, RigelError};
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub const CONFIG_SCHEMA_VERSION: &str = "0.1.0";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RigelConfig {
+    #[serde(default = "default_schema_version")]
+    pub version: String,
     #[serde(default)]
     pub log: LogConfig,
     #[serde(default)]
@@ -17,7 +22,27 @@ pub struct RigelConfig {
     #[serde(default)]
     pub listeners: Vec<ListenerConfig>,
     #[serde(default)]
-    pub plugins: Vec<PluginSpec>,
+    pub resources: ResourcesConfig,
+    #[serde(default)]
+    pub workflows: Vec<WorkflowConfig>,
+}
+
+impl Default for RigelConfig {
+    fn default() -> Self {
+        Self {
+            version: default_schema_version(),
+            log: LogConfig::default(),
+            server: ServerConfig::default(),
+            api: None,
+            listeners: Vec::new(),
+            resources: ResourcesConfig::default(),
+            workflows: Vec::new(),
+        }
+    }
+}
+
+fn default_schema_version() -> String {
+    CONFIG_SCHEMA_VERSION.to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -36,38 +61,32 @@ pub enum AnyPolicy {
 pub struct ServerConfig {
     #[serde(default)]
     pub any_policy: AnyPolicy,
+    #[serde(default = "default_true")]
+    pub block_non_in_recursion: bool,
     #[serde(default = "default_max_inflight_queries")]
     pub max_inflight_queries: usize,
     #[serde(default = "default_max_outbound_inflight")]
     pub max_outbound_inflight: usize,
     #[serde(default)]
     pub bootstrap_dns: Vec<String>,
-    #[serde(default = "default_true")]
-    pub block_non_in_recursion: bool,
+    #[serde(default = "default_tcp_idle_timeout_secs")]
+    pub tcp_idle_timeout_secs: u64,
+    #[serde(default = "default_max_tcp_pipeline")]
+    pub max_tcp_pipeline_inflight: usize,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             any_policy: AnyPolicy::Refuse,
+            block_non_in_recursion: true,
             max_inflight_queries: default_max_inflight_queries(),
             max_outbound_inflight: default_max_outbound_inflight(),
             bootstrap_dns: Vec::new(),
-            block_non_in_recursion: true,
+            tcp_idle_timeout_secs: default_tcp_idle_timeout_secs(),
+            max_tcp_pipeline_inflight: default_max_tcp_pipeline(),
         }
     }
-}
-
-fn default_max_inflight_queries() -> usize {
-    4096
-}
-
-fn default_max_outbound_inflight() -> usize {
-    2048
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,10 +101,6 @@ impl Default for LogConfig {
             level: default_log_level(),
         }
     }
-}
-
-fn default_log_level() -> String {
-    "info".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,10 +122,10 @@ pub enum ApiAuthConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ListenerConfig {
-    pub tag: String,
+    pub id: String,
     pub protocol: Protocol,
     pub listen: String,
-    pub entry: String,
+    pub workflow: String,
     #[serde(default)]
     pub tls_cert: Option<String>,
     #[serde(default)]
@@ -127,15 +142,661 @@ pub struct ListenerConfig {
     pub max_conns_per_ip: Option<usize>,
     #[serde(default)]
     pub pad_encrypted: Option<bool>,
+    #[serde(default)]
+    pub tcp_idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub max_tcp_pipeline_inflight: Option<usize>,
+}
+
+// ============================================================================
+// Layer 1: Global Reusable Resources
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ResourcesConfig {
+    #[serde(default)]
+    pub upstreams: Vec<UpstreamGroupConfig>,
+    #[serde(default)]
+    pub domain_sets: Vec<DomainSetConfig>,
+    #[serde(default)]
+    pub ip_sets: Vec<IpSetConfig>,
+    #[serde(default)]
+    pub adblocks: Vec<AdBlockConfig>,
+    #[serde(default)]
+    pub local_dns: Vec<LocalDnsConfig>,
+    #[serde(default)]
+    pub caches: Vec<CacheConfig>,
+    #[serde(default)]
+    pub optimizers: Vec<OptimizerConfig>,
+    #[serde(default)]
+    pub rate_limits: Vec<RateLimitConfig>,
+    #[serde(default)]
+    pub log_stores: Vec<LogStoreConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PluginSpec {
-    pub tag: String,
-    #[serde(rename = "type")]
-    pub plugin_type: String,
+pub struct SubscriptionSource {
     #[serde(default)]
-    pub args: serde_json::Value,
+    pub name: String,
+    pub url: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional explicit format: "auto" | "text" | "json" | "geosite" | "geoip" | "mmdb" | "srs" | "china_operator_ip"
+    #[serde(default = "default_auto")]
+    pub format: String,
+    /// Optional tag/selector inside `.dat` / `.mmdb` (e.g. `"cn"`, `"geolocation-!cn"`, `"CN"`).
+    #[serde(default)]
+    pub selector: Option<String>,
+    #[serde(default)]
+    pub update_interval_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpstreamServerConfig {
+    pub id: String,
+    pub addr: String,
+    #[serde(default)]
+    pub dial_addr: Option<String>,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub so_mark: Option<u32>,
+    /// Optional proxy URL: `socks5://[user:pass@]host:port` or `http://[user:pass@]host:port`.
+    #[serde(default)]
+    pub proxy: Option<String>,
+    /// Optional Linux egress network interface (`SO_BINDTODEVICE`).
+    #[serde(default)]
+    pub bind_interface: Option<String>,
+    /// Optional explicit source IPv4/IPv6 bind address.
+    #[serde(default)]
+    pub bind_ip: Option<String>,
+    #[serde(default)]
+    pub ecs: Option<String>,
+    #[serde(default)]
+    pub ecs_probe_url: Option<String>,
+    #[serde(default = "default_v4_ecs_prefix")]
+    pub ecs_v4_prefix: u8,
+    #[serde(default = "default_v6_ecs_prefix")]
+    pub ecs_v6_prefix: u8,
+    #[serde(default = "default_per_upstream_inflight")]
+    pub max_inflight: usize,
+    #[serde(default = "default_tcp_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpstreamGroupConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_concurrent")]
+    pub concurrent: usize,
+    /// "prefer_positive" | "fastest" | "balanced" | "consensus"
+    #[serde(default = "default_selection")]
+    pub selection: String,
+    #[serde(default = "default_ecs_refresh")]
+    pub ecs_refresh_secs: u64,
+    #[serde(default = "default_true")]
+    pub respect_client_ecs_privacy: bool,
+    #[serde(default)]
+    pub servers: Vec<UpstreamServerConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DomainSetKind {
+    #[default]
+    Static,
+    Classifier,
+    Dynamic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DomainSetConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub kind: DomainSetKind,
+    #[serde(default)]
+    pub rules: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub subscriptions: Vec<SubscriptionSource>,
+    #[serde(default = "default_sub_interval")]
+    pub update_interval_secs: u64,
+    #[serde(default = "default_max_file_mb")]
+    pub max_file_mb: usize,
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+    /// Classifier default group (`cn` or `foreign`).
+    #[serde(default = "default_cn_group")]
+    pub default_group: String,
+    #[serde(default)]
+    pub overrides_file: Option<String>,
+    /// Dynamic learned domain TTL and max entry cap.
+    #[serde(default = "default_dyn_ttl")]
+    pub ttl_secs: u64,
+    #[serde(default = "default_dyn_max")]
+    pub max_entries: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpSetConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub cidrs: Vec<String>,
+    /// Target ASN numbers when matching against ASN mapping entries or `.mmdb`.
+    #[serde(default)]
+    pub asns: Vec<u32>,
+    /// Inline `CIDR ASN` lines.
+    #[serde(default)]
+    pub asn_entries: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub subscriptions: Vec<SubscriptionSource>,
+    #[serde(default = "default_sub_interval")]
+    pub update_interval_secs: u64,
+    #[serde(default = "default_max_file_mb")]
+    pub max_file_mb: usize,
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdBlockConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub rules: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub subscriptions: Vec<SubscriptionSource>,
+    #[serde(default = "default_sub_interval")]
+    pub update_interval_secs: u64,
+    #[serde(default = "default_max_file_mb")]
+    pub max_file_mb: usize,
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+    #[serde(default = "default_true")]
+    pub enable_cname_cloaking: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalRrConfig {
+    /// Exact domain or wildcard (`*.lan`).
+    pub domain: String,
+    /// Record type: `A`, `AAAA`, `CNAME`, `TXT`, `PTR`, `MX`, `SRV`, `CAA`, `HTTPS`, `SVCB`.
+    #[serde(rename = "type")]
+    pub rtype: String,
+    pub value: String,
+    #[serde(default)]
+    pub ttl: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalDnsConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_lan_suffix")]
+    pub domain_suffix: String,
+    #[serde(default)]
+    pub records: Vec<LocalRrConfig>,
+    #[serde(default)]
+    pub hosts_files: Vec<String>,
+    #[serde(default)]
+    pub dhcp_leases_files: Vec<String>,
+    #[serde(default)]
+    pub static_devices: HashMap<String, String>,
+    #[serde(default)]
+    pub enable_arp_ndp: bool,
+    #[serde(default)]
+    pub enable_mdns: bool,
+    #[serde(default)]
+    pub enable_llmnr: bool,
+    #[serde(default = "default_hosts_ttl")]
+    pub ttl: u32,
+    #[serde(default = "default_true")]
+    pub block_private_ptr: bool,
+    #[serde(default = "default_true")]
+    pub block_unqualified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_max_memory_mb")]
+    pub max_memory_mb: u64,
+    #[serde(default = "default_max_entries")]
+    pub max_entries: usize,
+    #[serde(default = "default_min_ttl")]
+    pub min_ttl_secs: u32,
+    #[serde(default = "default_max_ttl")]
+    pub max_ttl_secs: u32,
+    #[serde(default = "default_nodata_ttl")]
+    pub nodata_fallback_ttl_secs: u32,
+    #[serde(default)]
+    pub failure_ttl_secs: u32,
+    /// Active hot-entry prefetch while still unexpired (NEVER Serve-Stale!).
+    #[serde(default)]
+    pub prefetch_enabled: bool,
+    #[serde(default = "default_prefetch_min_hits")]
+    pub prefetch_min_hits: u64,
+    /// Optional disk dump path (not exposed in WebUI per policy).
+    #[serde(default)]
+    pub dump_file: Option<String>,
+    #[serde(default = "default_dump_interval")]
+    pub dump_interval_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OptimizerConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enable_ip_selection: bool,
+    /// "best_within_budget" | "first_success" | "background"
+    #[serde(default = "default_sel_mode")]
+    pub selection_mode: String,
+    /// "tcp" | "icmp" | "tcp_then_icmp" | "hybrid"
+    #[serde(default = "default_probe_mode")]
+    pub probe_mode: String,
+    #[serde(default = "default_ports")]
+    pub probe_ports: Vec<u16>,
+    #[serde(default = "default_probe_timeout_ms")]
+    pub probe_timeout_ms: u64,
+    #[serde(default = "default_budget_ms")]
+    pub budget_ms: u64,
+    #[serde(default = "default_max_results")]
+    pub max_results: usize,
+    /// "dual" | "prefer_ipv4" | "prefer_ipv6" | "block_aaaa" | "latency_select"
+    #[serde(default = "default_ds_mode")]
+    pub dualstack_mode: String,
+    #[serde(default = "default_latency_threshold_ms")]
+    pub latency_threshold_ms: u64,
+    /// "skip" | "reorder_only"
+    #[serde(default = "default_dnssec_policy")]
+    pub dnssec_policy: String,
+    #[serde(default)]
+    pub allow_private_targets: bool,
+    #[serde(default = "default_opt_cache_size")]
+    pub cache_size: usize,
+    #[serde(default = "default_opt_cache_ttl")]
+    pub cache_ttl_secs: u64,
+    #[serde(default = "default_opt_fail_ttl")]
+    pub fail_ttl_secs: u64,
+    #[serde(default = "default_neg_ttl")]
+    pub negative_cache_ttl_secs: u64,
+    #[serde(default = "default_max_concurrent_probes")]
+    pub max_concurrent_probes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RateLimitMode {
+    #[default]
+    IngressQps,
+    UdpRrl,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RateLimitConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub mode: RateLimitMode,
+    /// Ingress QPS limit (when mode == ingress_qps).
+    #[serde(default = "default_qps")]
+    pub qps: u32,
+    #[serde(default = "default_burst")]
+    pub burst: u32,
+    /// UDP RRL limits (when mode == udp_rrl).
+    #[serde(default = "default_rrl_rps")]
+    pub responses_per_second: u32,
+    #[serde(default)]
+    pub nxdomains_per_second: Option<u32>,
+    #[serde(default)]
+    pub errors_per_second: Option<u32>,
+    #[serde(default)]
+    pub nodata_per_second: Option<u32>,
+    #[serde(default = "default_rrl_window")]
+    pub window_secs: u32,
+    /// Arbitrary IPv4 prefix length (0..=32).
+    #[serde(default = "default_rl_v4_prefix")]
+    pub v4_prefix: u8,
+    /// Arbitrary IPv6 prefix length (0..=128).
+    #[serde(default = "default_rl_v6_prefix")]
+    pub v6_prefix: u8,
+    /// RRL slip ratio: 0 = drop all exceeded, 1 = TC=1 all, N = TC=1 every Nth exceeded packet.
+    #[serde(default = "default_rrl_slip")]
+    pub slip: u32,
+    #[serde(default = "default_max_buckets")]
+    pub max_buckets: usize,
+    #[serde(default)]
+    pub allowlist: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogStoreConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    /// "memory" | "sqlite" | "remote"
+    #[serde(default = "default_storage")]
+    pub storage: String,
+    #[serde(default = "default_ring_size")]
+    pub ring_size: usize,
+    #[serde(default)]
+    pub sqlite_path: Option<String>,
+    #[serde(default = "default_retention_days")]
+    pub retention_days: u32,
+    #[serde(default = "default_true")]
+    pub restore_stats_on_start: bool,
+    #[serde(default)]
+    pub remote_url: Option<String>,
+    #[serde(default)]
+    pub remote_token: Option<String>,
+    #[serde(default = "default_batch_size")]
+    pub remote_batch_size: usize,
+    #[serde(default = "default_flush_ms")]
+    pub remote_flush_ms: u64,
+    #[serde(default = "default_max_retries")]
+    pub remote_max_retries: u32,
+    #[serde(default = "default_true")]
+    pub enable_trace: bool,
+}
+
+// ============================================================================
+// Layer 2: Unified Condition Expressions (AND / OR / NOT + Regex)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "logic", rename_all = "snake_case")]
+pub enum ConditionExpr {
+    All { items: Vec<ConditionExpr> },
+    Any { items: Vec<ConditionExpr> },
+    Not { item: Box<ConditionExpr> },
+    Rule(LeafCondition),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeafCondition {
+    pub field: String,
+    pub op: String,
+    #[serde(default)]
+    pub value: serde_json::Value,
+    /// Optional quantifier for multi-valued response fields (`any` | `all`), or extra key (e.g. header name / custom LAN suffix).
+    #[serde(default)]
+    pub extra: Option<String>,
+}
+
+// ============================================================================
+// Layer 3: Visual 8-Node DAG Workflows
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub is_subflow: bool,
+    #[serde(default)]
+    pub nodes: Vec<WorkflowNode>,
+    #[serde(default)]
+    pub edges: Vec<WorkflowEdge>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+pub struct NodePosition {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowNode {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub position: NodePosition,
+    pub config: NodeConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowEdge {
+    pub id: String,
+    pub from_node: String,
+    pub from_port: String,
+    pub to_node: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwitchCase {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    pub condition: ConditionExpr,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WeightedUpstreamRef {
+    pub upstream_id: String,
+    #[serde(default = "default_weight")]
+    pub weight: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueryHealthConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_failure_threshold")]
+    pub failure_threshold: u32,
+    #[serde(default = "default_recovery_successes")]
+    pub recovery_successes: u32,
+    #[serde(default = "default_probe_interval")]
+    pub probe_interval_secs: u64,
+    #[serde(default = "default_max_backoff")]
+    pub max_backoff_secs: u64,
+    #[serde(default = "default_probe_domain")]
+    pub probe_domain: String,
+    #[serde(default = "default_probe_qtype")]
+    pub probe_qtype: String,
+    #[serde(default = "default_failover_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+impl Default for QueryHealthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            failure_threshold: default_failure_threshold(),
+            recovery_successes: default_recovery_successes(),
+            probe_interval_secs: default_probe_interval(),
+            max_backoff_secs: default_max_backoff(),
+            probe_domain: default_probe_domain(),
+            probe_qtype: default_probe_qtype(),
+            timeout_ms: default_failover_timeout_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EcsTransformConfig {
+    /// "preset" | "client" | "strip" | "strip_and_preset"
+    pub mode: String,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default = "default_v4_ecs_prefix")]
+    pub v4_mask: u8,
+    #[serde(default = "default_v6_ecs_prefix")]
+    pub v6_mask: u8,
+    #[serde(default = "default_true")]
+    pub respect_privacy_zero: bool,
+    #[serde(default)]
+    pub allow_private_client: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FilterRdataTransformConfig {
+    #[serde(default)]
+    pub ip_set_ids: Vec<String>,
+    #[serde(default)]
+    pub cidrs: Vec<String>,
+    #[serde(default)]
+    pub classes: Vec<String>,
+    #[serde(default)]
+    pub force_signed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NodeConfig {
+    Entry {
+        #[serde(default)]
+        log_store_id: Option<String>,
+    },
+    RateLimit {
+        rate_limit_id: String,
+    },
+    Switch {
+        #[serde(default)]
+        cases: Vec<SwitchCase>,
+    },
+    Cache {
+        cache_id: String,
+    },
+    Query {
+        /// Upstream groups to query.
+        #[serde(default)]
+        upstreams: Vec<WeightedUpstreamRef>,
+        /// "single" | "race_merge" | "weighted"
+        #[serde(default = "default_query_strategy")]
+        strategy: String,
+        #[serde(default = "default_agg_window_ms")]
+        aggregate_window_ms: u64,
+        #[serde(default = "default_max_merge_ips")]
+        max_merge_ips: usize,
+        #[serde(default)]
+        health: QueryHealthConfig,
+        #[serde(default)]
+        route_label: Option<String>,
+    },
+    Optimize {
+        optimizer_id: String,
+    },
+    Transform {
+        #[serde(default)]
+        redirect: HashMap<String, String>,
+        #[serde(default)]
+        ecs: Option<EcsTransformConfig>,
+        #[serde(default)]
+        strip_edns_codes: Vec<u16>,
+        #[serde(default)]
+        max_udp_payload: Option<u16>,
+        #[serde(default)]
+        drop_resp: bool,
+        #[serde(default)]
+        filter_rdata: Option<FilterRdataTransformConfig>,
+        #[serde(default)]
+        strip_svcb_params: Vec<String>,
+        #[serde(default)]
+        ttl_min: Option<u32>,
+        #[serde(default)]
+        ttl_max: Option<u32>,
+        #[serde(default)]
+        ede_code: Option<String>,
+        #[serde(default)]
+        ede_text: Option<String>,
+        #[serde(default)]
+        skip_parent_cache: bool,
+        #[serde(default)]
+        bypass_cache: bool,
+        #[serde(default)]
+        learn_domain_set_id: Option<String>,
+        #[serde(default)]
+        learn_reason: Option<String>,
+        #[serde(default)]
+        add_marks: Vec<u32>,
+        #[serde(default)]
+        route_label: Option<String>,
+        #[serde(default)]
+        call_subflow_id: Option<String>,
+    },
+    Respond {
+        /// "passthrough" | "local_dns" | "reject" | "black_hole" | "static_rr" | "adblock_rewrite" | "drop"
+        #[serde(default = "default_respond_mode")]
+        mode: String,
+        #[serde(default)]
+        local_dns_id: Option<String>,
+        #[serde(default)]
+        adblock_id: Option<String>,
+        #[serde(default)]
+        rcode: Option<String>,
+        #[serde(default)]
+        ede_code: Option<String>,
+        #[serde(default)]
+        ede_text: Option<String>,
+        #[serde(default)]
+        soa_ttl: Option<u32>,
+        #[serde(default)]
+        mark_blocked: Option<bool>,
+        #[serde(default)]
+        black_hole_ips: Vec<String>,
+        #[serde(default)]
+        static_records: Vec<LocalRrConfig>,
+        #[serde(default = "default_hosts_ttl")]
+        ttl: u32,
+    },
+}
+
+impl NodeConfig {
+    pub fn type_str(&self) -> &'static str {
+        match self {
+            Self::Entry { .. } => "entry",
+            Self::RateLimit { .. } => "rate_limit",
+            Self::Switch { .. } => "switch",
+            Self::Cache { .. } => "cache",
+            Self::Query { .. } => "query",
+            Self::Optimize { .. } => "optimize",
+            Self::Transform { .. } => "transform",
+            Self::Respond { .. } => "respond",
+        }
+    }
+
+    pub fn valid_out_ports(&self) -> Vec<String> {
+        match self {
+            Self::Entry { .. } | Self::Optimize { .. } | Self::Transform { .. } => {
+                vec!["out".into()]
+            }
+            Self::RateLimit { .. } => vec!["pass".into(), "exceeded".into()],
+            Self::Cache { .. } => vec!["hit".into(), "miss".into()],
+            Self::Query { health, .. } => {
+                let mut ports = vec!["ok".into(), "error".into()];
+                if health.enabled {
+                    ports.push("degraded".into());
+                }
+                ports
+            }
+            Self::Switch { cases } => {
+                let mut ports: Vec<String> = cases.iter().map(|c| c.id.clone()).collect();
+                ports.push("default".into());
+                ports
+            }
+            Self::Respond { .. } => Vec::new(),
+        }
+    }
 }
 
 pub fn config_version(content: &str) -> String {
@@ -157,7 +818,6 @@ pub fn parse_config_str(content: &str) -> Result<RigelConfig> {
             .map_err(|e| RigelError::Config(format!("invalid YAML configuration: {e}")))?
     };
 
-    // Validate security-critical configuration invariants.
     if let Some(api) = &cfg.api
         && let Some(ApiAuthConfig::Basic { username, password }) = &api.auth
         && (username.trim().is_empty() || password.is_empty())
@@ -176,4 +836,209 @@ pub fn load_config_file(path: &Path) -> Result<(String, RigelConfig)> {
     })?;
     let cfg = parse_config_str(&raw)?;
     Ok((raw, cfg))
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_auto() -> String {
+    "auto".into()
+}
+fn default_log_level() -> String {
+    "info".into()
+}
+fn default_max_inflight_queries() -> usize {
+    4096
+}
+fn default_max_outbound_inflight() -> usize {
+    2048
+}
+fn default_tcp_idle_timeout_secs() -> u64 {
+    30
+}
+fn default_max_tcp_pipeline() -> usize {
+    32
+}
+fn default_timeout_secs() -> u64 {
+    4
+}
+fn default_v4_ecs_prefix() -> u8 {
+    24
+}
+fn default_v6_ecs_prefix() -> u8 {
+    56
+}
+fn default_per_upstream_inflight() -> usize {
+    512
+}
+fn default_concurrent() -> usize {
+    2
+}
+fn default_selection() -> String {
+    "prefer_positive".into()
+}
+fn default_ecs_refresh() -> u64 {
+    300
+}
+fn default_sub_interval() -> u64 {
+    86400
+}
+fn default_max_file_mb() -> usize {
+    32
+}
+fn default_cn_group() -> String {
+    "cn".into()
+}
+fn default_dyn_ttl() -> u64 {
+    3600
+}
+fn default_dyn_max() -> usize {
+    4096
+}
+fn default_lan_suffix() -> String {
+    "lan".into()
+}
+fn default_hosts_ttl() -> u32 {
+    60
+}
+fn default_max_memory_mb() -> u64 {
+    64
+}
+fn default_max_entries() -> usize {
+    100_000
+}
+fn default_min_ttl() -> u32 {
+    1
+}
+fn default_max_ttl() -> u32 {
+    86400
+}
+fn default_nodata_ttl() -> u32 {
+    30
+}
+fn default_prefetch_min_hits() -> u64 {
+    3
+}
+fn default_dump_interval() -> u64 {
+    300
+}
+fn default_sel_mode() -> String {
+    "best_within_budget".into()
+}
+fn default_probe_mode() -> String {
+    "tcp".into()
+}
+fn default_ports() -> Vec<u16> {
+    vec![443, 80]
+}
+fn default_probe_timeout_ms() -> u64 {
+    1500
+}
+fn default_budget_ms() -> u64 {
+    180
+}
+fn default_max_results() -> usize {
+    4
+}
+fn default_ds_mode() -> String {
+    "dual".into()
+}
+fn default_latency_threshold_ms() -> u64 {
+    30
+}
+fn default_dnssec_policy() -> String {
+    "skip".into()
+}
+fn default_opt_cache_size() -> usize {
+    4096
+}
+fn default_opt_cache_ttl() -> u64 {
+    300
+}
+fn default_opt_fail_ttl() -> u64 {
+    30
+}
+fn default_neg_ttl() -> u64 {
+    60
+}
+fn default_max_concurrent_probes() -> usize {
+    64
+}
+fn default_qps() -> u32 {
+    100
+}
+fn default_burst() -> u32 {
+    200
+}
+fn default_rrl_rps() -> u32 {
+    15
+}
+fn default_rrl_window() -> u32 {
+    5
+}
+fn default_rl_v4_prefix() -> u8 {
+    32
+}
+fn default_rl_v6_prefix() -> u8 {
+    56
+}
+fn default_rrl_slip() -> u32 {
+    2
+}
+fn default_max_buckets() -> usize {
+    16384
+}
+fn default_storage() -> String {
+    "memory".into()
+}
+fn default_ring_size() -> usize {
+    2000
+}
+fn default_retention_days() -> u32 {
+    90
+}
+fn default_batch_size() -> usize {
+    100
+}
+fn default_flush_ms() -> u64 {
+    2000
+}
+fn default_max_retries() -> u32 {
+    3
+}
+fn default_weight() -> u32 {
+    1
+}
+fn default_failure_threshold() -> u32 {
+    3
+}
+fn default_recovery_successes() -> u32 {
+    2
+}
+fn default_probe_interval() -> u64 {
+    15
+}
+fn default_max_backoff() -> u64 {
+    120
+}
+fn default_probe_domain() -> String {
+    "www.gstatic.com".into()
+}
+fn default_probe_qtype() -> String {
+    "A".into()
+}
+fn default_failover_timeout_ms() -> u64 {
+    3000
+}
+fn default_query_strategy() -> String {
+    "single".into()
+}
+fn default_agg_window_ms() -> u64 {
+    60
+}
+fn default_max_merge_ips() -> usize {
+    16
+}
+fn default_respond_mode() -> String {
+    "passthrough".into()
 }

@@ -1,25 +1,31 @@
-//! Core runtime, atomic plugin contracts, dependency graph validation,
-//! zero-downtime ArcSwap hot reload, and observability primitives for Rigel.
+//! Rigel 0.1.0 core: 3-layer declarative config schema, precompiled condition engine,
+//! 8-node DAG validator, zero-downtime ArcSwap runtime, and observability primitives.
 
+pub mod condition;
 pub mod config;
 pub mod context;
+pub mod dag;
+pub mod engine;
 pub mod error;
-pub mod plugin;
 pub mod runtime;
 pub mod telemetry;
 
+pub use condition::{CompiledPredicate, ResourceLookup, collect_condition_refs, parse_ptr_ip};
 pub use config::{
-    AnyPolicy, ApiAuthConfig, ApiConfig, ListenerConfig, PluginSpec, RigelConfig, ServerConfig,
-    load_config_file, parse_config_str,
+    AdBlockConfig, AnyPolicy, ApiAuthConfig, ApiConfig, CONFIG_SCHEMA_VERSION, CacheConfig,
+    ConditionExpr, DomainSetConfig, DomainSetKind, EcsTransformConfig, FilterRdataTransformConfig,
+    IpSetConfig, LeafCondition, ListenerConfig, LocalDnsConfig, LocalRrConfig, LogConfig,
+    LogStoreConfig, NodeConfig, NodePosition, OptimizerConfig, QueryHealthConfig, RateLimitConfig,
+    RateLimitMode, ResourcesConfig, RigelConfig, ServerConfig, SubscriptionSource, SwitchCase,
+    UpstreamGroupConfig, UpstreamServerConfig, WeightedUpstreamRef, WorkflowConfig, WorkflowEdge,
+    WorkflowNode, config_version, load_config_file, parse_config_str,
 };
-pub use context::{ExecStep, IngressMeta, Protocol, QueryContext, TraceEvent};
+pub use context::{IngressMeta, Protocol, QueryContext, TraceHop};
+pub use dag::{SchemaCatalog, ValidationReport, WorkflowReport, build_schema_catalog, validate_config_graph};
+pub use engine::{DnsEngine, EngineBuilder, ReloadStash};
 pub use error::{Result, RigelError};
-pub use plugin::{
-    ActionPlugin, BuiltPlugin, CatalogField, DependencyEdge, DependencyGraph, NextStep,
-    PluginCategory, PluginFactory, PluginInitCtx, PluginMeta, PluginRegistry, ReloadStash,
-    RulePlugin, SequenceFlowReport,
-};
 pub use runtime::{DnsReply, PreparedReload, ReloadState, Runtime, RuntimeManager};
 pub use telemetry::{
-    LogBuffer, LogEntry, RingLogLayer, ServerStats, escape_prom_label, global_log_buffer,
+    DeviceNameResolver, LogBuffer, LogEntry, OverviewStatsSnapshot, RingLogLayer, ServerStats,
+    TopItem, escape_prom_label, global_log_buffer,
 };

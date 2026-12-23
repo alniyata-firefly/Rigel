@@ -1,6 +1,8 @@
 use std::fs::File;
 use std::io::BufReader;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use arc_swap::ArcSwap;
 use rigel_core::{Result, RigelError};
@@ -70,23 +72,41 @@ pub fn load_server_tls_config(
     Ok(Arc::new(cfg))
 }
 
-/// Hot-reloadable TLS server config holder backed by `ArcSwap`.
+fn file_mtime_sig(cert_path: &str, key_path: &str) -> u64 {
+    let mut sig = 0u64;
+    for path in [cert_path, key_path] {
+        if let Ok(meta) = std::fs::metadata(path)
+            && let Ok(mod_t) = meta.modified()
+            && let Ok(dur) = mod_t.duration_since(UNIX_EPOCH)
+        {
+            sig = sig
+                .wrapping_mul(31)
+                .wrapping_add(dur.as_nanos() as u64 ^ meta.len());
+        }
+    }
+    sig
+}
+
+/// Hot-reloadable TLS server config holder backed by `ArcSwap` + mtime change detection.
 #[derive(Debug)]
 pub struct ReloadableServerTls {
     cert_path: String,
     key_path: String,
     alpn: Vec<Vec<u8>>,
     current: ArcSwap<ServerConfig>,
+    last_sig: AtomicU64,
 }
 
 impl ReloadableServerTls {
     pub fn load(cert_path: String, key_path: String, alpn: Vec<Vec<u8>>) -> Result<Self> {
         let initial = load_server_tls_config(&cert_path, &key_path, alpn.clone())?;
+        let sig = file_mtime_sig(&cert_path, &key_path);
         Ok(Self {
             cert_path,
             key_path,
             alpn,
             current: ArcSwap::new(initial),
+            last_sig: AtomicU64::new(sig),
         })
     }
 
@@ -98,6 +118,20 @@ impl ReloadableServerTls {
     pub fn reload(&self) -> Result<()> {
         let next = load_server_tls_config(&self.cert_path, &self.key_path, self.alpn.clone())?;
         self.current.store(next);
+        self.last_sig
+            .store(file_mtime_sig(&self.cert_path, &self.key_path), Ordering::Release);
         Ok(())
+    }
+
+    /// Reload only when certificate or key mtime/size actually changed on disk.
+    pub fn reload_if_changed(&self) -> Result<bool> {
+        let sig = file_mtime_sig(&self.cert_path, &self.key_path);
+        if sig == 0 || sig == self.last_sig.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let next = load_server_tls_config(&self.cert_path, &self.key_path, self.alpn.clone())?;
+        self.current.store(next);
+        self.last_sig.store(sig, Ordering::Release);
+        Ok(true)
     }
 }

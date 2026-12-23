@@ -189,3 +189,212 @@ pub fn mask_ip(ip: IpAddr, prefix_len: u8) -> IpAddr {
         }
     }
 }
+
+/// Longest-prefix-match O(log N) IPv4/IPv6 table mapping CIDRs to arbitrary values
+/// (e.g., BGP ASN or country code). Nested prefixes are flattened into non-overlapping
+/// sorted intervals at build time so lookup is a single binary search.
+#[derive(Debug, Clone)]
+pub struct IpPrefixValueTable<V> {
+    v4: Vec<(u32, u32, V)>,
+    v6: Vec<(u128, u128, V)>,
+    raw_count: usize,
+}
+
+impl<V> Default for IpPrefixValueTable<V> {
+    fn default() -> Self {
+        Self {
+            v4: Vec::new(),
+            v6: Vec::new(),
+            raw_count: 0,
+        }
+    }
+}
+
+impl<V: Clone + PartialEq> IpPrefixValueTable<V> {
+    pub fn from_entries(entries: impl IntoIterator<Item = (IpNet, V)>) -> Self {
+        let mut raw_v4: Vec<(u32, u32, u8, V)> = Vec::new();
+        let mut raw_v6: Vec<(u128, u128, u8, V)> = Vec::new();
+        let mut raw_count = 0usize;
+
+        for (net, val) in entries {
+            raw_count += 1;
+            match canonicalize_net(net) {
+                IpNet::V4(n4) => raw_v4.push((
+                    u32::from(n4.network()),
+                    u32::from(n4.broadcast()),
+                    n4.prefix_len(),
+                    val,
+                )),
+                IpNet::V6(n6) => raw_v6.push((
+                    u128::from(n6.network()),
+                    u128::from(n6.broadcast()),
+                    n6.prefix_len(),
+                    val,
+                )),
+            }
+        }
+
+        Self {
+            v4: flatten_lpm_u32(raw_v4),
+            v6: flatten_lpm_u128(raw_v6),
+            raw_count,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.v4.is_empty() && self.v6.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.raw_count
+    }
+
+    #[inline]
+    pub fn lookup(&self, ip: IpAddr) -> Option<&V> {
+        match canonicalize_ip(ip) {
+            IpAddr::V4(v4) => {
+                let x = u32::from(v4);
+                let idx = self.v4.partition_point(|(s, _, _)| *s <= x);
+                if idx > 0 && x <= self.v4[idx - 1].1 {
+                    Some(&self.v4[idx - 1].2)
+                } else {
+                    None
+                }
+            }
+            IpAddr::V6(v6) => {
+                let x = u128::from(v6);
+                let idx = self.v6.partition_point(|(s, _, _)| *s <= x);
+                if idx > 0 && x <= self.v6[idx - 1].1 {
+                    Some(&self.v6[idx - 1].2)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Flatten nested CIDR intervals (guaranteed laminar: either disjoint or nested)
+/// into non-overlapping sorted ranges with longest-prefix-match winners.
+fn flatten_lpm_u32<V: Clone + PartialEq>(mut items: Vec<(u32, u32, u8, V)>) -> Vec<(u32, u32, V)> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    // Sort by start ASC, then broader prefix (smaller prefix_len) first so parents precede children.
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    let mut out: Vec<(u32, u32, V)> = Vec::with_capacity(items.len());
+    let mut stack: Vec<(u32, u32, u8, V)> = Vec::new();
+    let mut cursor: u64 = 0;
+
+    let push_seg = |out: &mut Vec<(u32, u32, V)>, s: u32, e: u32, v: &V| {
+        if s > e {
+            return;
+        }
+        if let Some(last) = out.last_mut()
+            && last.2 == *v
+            && last.1.saturating_add(1) == s
+        {
+            last.1 = e;
+            return;
+        }
+        out.push((s, e, v.clone()));
+    };
+
+    for (s, e, plen, val) in items {
+        let s64 = s as u64;
+        while let Some(top) = stack.last() {
+            if (top.1 as u64) < s64 {
+                if cursor <= top.1 as u64 {
+                    push_seg(&mut out, cursor as u32, top.1, &top.3);
+                    cursor = top.1 as u64 + 1;
+                }
+                stack.pop();
+            } else {
+                break;
+            }
+        }
+        if let Some(top) = stack.last() {
+            if cursor < s64 {
+                push_seg(&mut out, cursor as u32, (s64 - 1) as u32, &top.3);
+            }
+            // Same exact prefix: later entry wins by replacing top.
+            if top.0 == s && top.1 == e && top.2 == plen {
+                stack.pop();
+            }
+        }
+        cursor = cursor.max(s64);
+        stack.push((s, e, plen, val));
+    }
+    while let Some(top) = stack.pop() {
+        if cursor <= top.1 as u64 {
+            push_seg(&mut out, cursor as u32, top.1, &top.3);
+            cursor = top.1 as u64 + 1;
+        }
+    }
+    out
+}
+
+fn flatten_lpm_u128<V: Clone + PartialEq>(
+    mut items: Vec<(u128, u128, u8, V)>,
+) -> Vec<(u128, u128, V)> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    let mut out: Vec<(u128, u128, V)> = Vec::with_capacity(items.len());
+    let mut stack: Vec<(u128, u128, u8, V)> = Vec::new();
+    let mut cursor: Option<u128> = None;
+
+    let push_seg = |out: &mut Vec<(u128, u128, V)>, s: u128, e: u128, v: &V| {
+        if s > e {
+            return;
+        }
+        if let Some(last) = out.last_mut()
+            && last.2 == *v
+            && last.1.checked_add(1) == Some(s)
+        {
+            last.1 = e;
+            return;
+        }
+        out.push((s, e, v.clone()));
+    };
+
+    for (s, e, plen, val) in items {
+        while let Some(top) = stack.last() {
+            if top.1 < s {
+                if let Some(cur) = cursor
+                    && cur <= top.1
+                {
+                    push_seg(&mut out, cur, top.1, &top.3);
+                    cursor = top.1.checked_add(1);
+                }
+                stack.pop();
+            } else {
+                break;
+            }
+        }
+        if let Some(top) = stack.last() {
+            if let Some(cur) = cursor
+                && cur < s
+            {
+                push_seg(&mut out, cur, s - 1, &top.3);
+            }
+            if top.0 == s && top.1 == e && top.2 == plen {
+                stack.pop();
+            }
+        }
+        cursor = Some(cursor.map_or(s, |c| c.max(s)));
+        stack.push((s, e, plen, val));
+    }
+    while let Some(top) = stack.pop() {
+        if let Some(cur) = cursor
+            && cur <= top.1
+        {
+            push_seg(&mut out, cur, top.1, &top.3);
+            cursor = top.1.checked_add(1);
+        }
+    }
+    out
+}

@@ -1,292 +1,474 @@
 import { useEffect, useState } from 'react';
-import { Button, Input, Modal, Select, Switch, Table, Tabs, Tag, message } from 'antd';
 import {
+  Button,
+  Input,
+  InputNumber,
+  Modal,
+  Select,
+  Space,
+  Switch,
+  Table,
+  Tabs,
+  Tag,
+  message,
+} from 'antd';
+import {
+  Activity,
   CheckCircle2,
+  Copy,
+  FileCode2,
   Lock,
   Plus,
+  Radio,
   RefreshCw,
   Save,
-  Server,
-  SlidersHorizontal,
-  Trash2,
+  Sliders,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import type { ConfigResponse, ListenerConfig, OverviewResponse } from '../lib/api';
-import { formatUnix } from '../lib/units';
+import type {
+  ConfigResponse,
+  ListenerConfig,
+  OverviewResponse,
+  Protocol,
+  RigelConfig,
+} from '../lib/api';
 
 interface Props {
   configRes: ConfigResponse | null;
   overview: OverviewResponse | null;
-  onSaved: () => void;
+  onSaveConfig: (next: RigelConfig, reload?: boolean) => Promise<boolean>;
+  onRefresh: () => Promise<void>;
 }
 
-export default function SystemPage({ configRes, overview, onSaved }: Props) {
-  const [rawText, setRawText] = useState(configRes?.raw ?? '');
-  const [busy, setBusy] = useState(false);
-  const [metricsText, setMetricsText] = useState('');
+const PROTOCOL_OPTIONS: { value: Protocol; label: string }[] = [
+  { value: 'udp', label: 'UDP' },
+  { value: 'tcp', label: 'TCP' },
+  { value: 'dot', label: 'DoT (TLS)' },
+  { value: 'doh', label: 'DoH (HTTP/1.1 & H2)' },
+  { value: 'doh3', label: 'DoH3 (HTTP/3 QUIC)' },
+  { value: 'doq', label: 'DoQ (QUIC)' },
+];
 
-  // Listener modal
-  const [listenerModal, setListenerModal] = useState(false);
-  const [lTag, setLTag] = useState('');
-  const [lProto, setLProto] = useState<ListenerConfig['protocol']>('udp');
-  const [lAddr, setLAddr] = useState('0.0.0.0:53');
-  const [lEntry, setLEntry] = useState('main');
-  const [lCert, setLCert] = useState('');
-  const [lKey, setLKey] = useState('');
-  const [lPath, setLPath] = useState('/dns-query');
+function addressFamilyTag(listen: string) {
+  const s = listen.trim();
+  if (s.startsWith('[::]:') || s === '[::]') return <Tag color="blue">IPv4/IPv6</Tag>;
+  if (s.startsWith('[')) return <Tag color="cyan">IPv6</Tag>;
+  return <Tag>IPv4</Tag>;
+}
+
+export default function SystemPage({ configRes, overview, onSaveConfig, onRefresh }: Props) {
+  const [tab, setTab] = useState('listeners');
+  const [listenerModal, setListenerModal] = useState<{
+    open: boolean;
+    editing: ListenerConfig | null;
+    isEdit: boolean;
+  }>({ open: false, editing: null, isEdit: false });
+
+  // Global server settings draft
+  const [serverDraft, setServerDraft] = useState<RigelConfig | null>(null);
 
   // Basic auth state
   const [authEnabled, setAuthEnabled] = useState(false);
   const [authUser, setAuthUser] = useState('admin');
   const [authPass, setAuthPass] = useState('');
 
+  // Raw config editor
+  const [rawJson, setRawJson] = useState('');
+  const [validating, setValidating] = useState(false);
+
+  // Prometheus metrics
+  const [metricsText, setMetricsText] = useState('');
+  const [metricsLoading, setMetricsLoading] = useState(false);
+
   useEffect(() => {
-    setRawText(configRes?.raw ?? '');
-    const auth = configRes?.config.api?.auth;
-    setAuthEnabled(Boolean(auth));
-    if (auth) {
+    if (!configRes) return;
+    setServerDraft(structuredClone(configRes.config));
+    setRawJson(configRes.raw);
+    const auth = configRes.config.api?.auth;
+    if (auth?.type === 'basic') {
+      setAuthEnabled(true);
       setAuthUser(auth.username);
       setAuthPass(auth.password);
+    } else {
+      setAuthEnabled(false);
     }
   }, [configRes]);
 
-  async function loadMetrics() {
+  const loadMetrics = async () => {
+    setMetricsLoading(true);
     try {
-      setMetricsText(await api.metricsText());
-    } catch {
-      /* ignore */
+      const txt = await api.metrics();
+      setMetricsText(txt);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '加载指标失败');
+    } finally {
+      setMetricsLoading(false);
     }
-  }
+  };
 
-  async function saveRaw(reload: boolean) {
-    setBusy(true);
-    try {
-      const check = await api.validateConfig({ raw: rawText });
-      if (!check.valid) {
-        message.error(check.error ?? '配置校验失败');
+  useEffect(() => {
+    if (tab === 'metrics') loadMetrics();
+  }, [tab]);
+
+  if (!configRes || !serverDraft) return <div className="section-card">加载系统设置中...</div>;
+
+  const config = configRes.config;
+  const mainWorkflows = config.workflows.filter((w) => !w.is_subflow);
+
+  const saveListener = async () => {
+    const ed = listenerModal.editing;
+    if (!ed || !ed.id.trim() || !ed.listen.trim() || !ed.workflow) {
+      message.error('请填写监听 ID、地址与绑定工作流');
+      return;
+    }
+    const next = structuredClone(config);
+    const idx = next.listeners.findIndex((l) => l.id === ed.id);
+    if (idx >= 0) next.listeners[idx] = ed;
+    else next.listeners.push(ed);
+    const ok = await onSaveConfig(next, true);
+    if (ok) setListenerModal({ open: false, editing: null, isEdit: false });
+  };
+
+  const saveGlobalSettings = async () => {
+    await onSaveConfig(serverDraft, true);
+  };
+
+  const saveAuth = async () => {
+    const next = structuredClone(config);
+    if (!next.api) {
+      next.api = { listen: '127.0.0.1:9090', cors_origins: [] };
+    }
+    if (authEnabled) {
+      if (!authUser.trim() || !authPass) {
+        message.error('开启访问认证时用户名与密码不能为空');
         return;
       }
-      await api.putConfig({ raw: rawText, reload });
-      message.success(reload ? '配置已保存并零中断热重载' : '配置校验通过并已保存');
-      onSaved();
-    } catch (e) {
-      message.error(e instanceof Error ? e.message : '操作失败');
-    } finally {
-      setBusy(false);
+      next.api.auth = { type: 'basic', username: authUser.trim(), password: authPass };
+    } else {
+      next.api.auth = null;
     }
-  }
-
-  async function triggerReload() {
-    setBusy(true);
-    try {
-      await api.reload();
-      message.success('零中断热重载完成');
-      onSaved();
-    } catch (e) {
-      message.error(e instanceof Error ? e.message : '热重载失败');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function saveListeners(nextListeners: ListenerConfig[]) {
-    if (!configRes) return;
-    const nextCfg = { ...configRes.config, listeners: nextListeners };
-    setBusy(true);
-    try {
-      await api.putConfig({ config: nextCfg, reload: true });
-      message.success('监听配置已热更新');
-      onSaved();
-    } catch (e) {
-      message.error(e instanceof Error ? e.message : '更新失败');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function addListener() {
-    if (!configRes) return;
-    if (!lTag.trim() || !lAddr.trim() || !lEntry.trim()) {
-      message.warning('请填写完整监听参数');
-      return;
-    }
-    const item: ListenerConfig = {
-      tag: lTag.trim(),
-      protocol: lProto,
-      listen: lAddr.trim(),
-      entry: lEntry.trim(),
-    };
-    if (lProto === 'dot' || lProto === 'doq') {
-      item.tls_cert = lCert.trim() || undefined;
-      item.tls_key = lKey.trim() || undefined;
-    }
-    if (lProto === 'doh') {
-      item.url_path = lPath.trim() || '/dns-query';
-    }
-    const next: ListenerConfig[] = [...configRes.config.listeners, item];
-    setListenerModal(false);
-    saveListeners(next);
-  }
-
-  async function saveAuth() {
-    if (!configRes?.config.api) return;
-    if (authEnabled && (!authUser.trim() || !authPass.trim())) {
-      message.warning('启用认证时用户名与密码不能为空');
-      return;
-    }
-    const nextCfg = structuredClone(configRes.config);
-    nextCfg.api!.auth = authEnabled
-      ? { type: 'basic', username: authUser.trim(), password: authPass }
-      : null;
-    setBusy(true);
-    try {
-      await api.putConfig({ config: nextCfg, reload: true });
-      message.success('管理接口认证配置已热生效');
-      onSaved();
-    } catch (e) {
-      message.error(e instanceof Error ? e.message : '保存失败');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  const actions = (configRes?.config.plugins ?? []).filter((p) => p.type === 'sequence');
+    await onSaveConfig(next, true);
+  };
 
   return (
     <div className="section-card">
-      <div className="section-header">
-        <div className="section-title">
-          <SlidersHorizontal size={16} />
-          <span>系统管理</span>
-        </div>
-        <Button
-          className="rigel-btn rigel-btn-primary"
-          icon={<RefreshCw size={14} />}
-          loading={busy}
-          onClick={triggerReload}
-        >
-          零中断热重载
-        </Button>
-      </div>
-
       <Tabs
-        onChange={(k) => {
-          if (k === 'metrics') loadMetrics();
-        }}
+        activeKey={tab}
+        onChange={setTab}
         items={[
           {
             key: 'listeners',
-            label: '双栈监听口',
+            label: (
+              <Space size={6}>
+                <Radio size={14} />
+                <span>监听端口 ({config.listeners.length})</span>
+              </Space>
+            ),
             children: (
-              <div style={{ display: 'grid', gap: 14 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <Server size={15} style={{ color: 'var(--accent)' }} />
-                    <span className="mono" style={{ color: 'var(--muted)' }}>
-                      配置文件：{configRes?.path ?? '—'}
-                    </span>
-                  </div>
+              <>
+                <div className="section-header">
+                  <div className="section-title">DNS 服务监听端口</div>
                   <Button
                     className="rigel-btn rigel-btn-primary"
-                    size="small"
-                    icon={<Plus size={13} />}
-                    onClick={() => {
-                      setLTag(`dns_${(configRes?.config.listeners.length ?? 0) + 1}`);
-                      setLEntry(actions[0]?.tag ?? 'main');
-                      setListenerModal(true);
-                    }}
+                    icon={<Plus size={14} />}
+                    onClick={() =>
+                      setListenerModal({
+                        open: true,
+                        isEdit: false,
+                        editing: {
+                          id: `ls_${Date.now().toString(36).slice(-4)}`,
+                          protocol: 'udp',
+                          listen: '[::]:5353',
+                          workflow: mainWorkflows[0]?.id ?? 'main',
+                          trusted_proxies: [],
+                          udp_workers: 0,
+                          max_conns: 1024,
+                          max_conns_per_ip: 64,
+                          pad_encrypted: true,
+                        },
+                      })
+                    }
                   >
-                    新增监听
+                    新增监听端口
                   </Button>
                 </div>
-
                 <Table
                   size="small"
+                  rowKey="id"
                   pagination={false}
-                  rowKey="tag"
-                  dataSource={configRes?.config.listeners ?? []}
+                  dataSource={config.listeners}
                   columns={[
-                    { title: '监听标识', dataIndex: 'tag', width: 160, render: (v: string) => <span className="mono">{v}</span> },
+                    {
+                      title: '标识',
+                      dataIndex: 'id',
+                      render: (v: string) => <span className="mono">{v}</span>,
+                    },
                     {
                       title: '协议',
                       dataIndex: 'protocol',
-                      width: 85,
+                      width: 90,
                       render: (v: string) => <Tag color="blue">{v.toUpperCase()}</Tag>,
                     },
                     {
                       title: '监听地址',
                       dataIndex: 'listen',
                       render: (v: string) => (
-                        <span className="mono">
-                          {v} <Tag style={{ marginLeft: 4 }}>{v.includes('[') ? 'IPv6' : 'IPv4'}</Tag>
-                        </span>
+                        <Space size={6}>
+                          <span className="mono">{v}</span>
+                          {addressFamilyTag(v)}
+                        </Space>
                       ),
                     },
                     {
-                      title: '附加参数',
-                      key: 'extra',
-                      render: (_, r) =>
-                        r.url_path ? (
-                          <span className="mono">{r.url_path}</span>
-                        ) : r.tls_cert ? (
-                          <span className="mono">{r.tls_cert}</span>
-                        ) : (
-                          '—'
-                        ),
+                      title: '绑定工作流',
+                      dataIndex: 'workflow',
+                      render: (v: string) => <Tag>{v}</Tag>,
                     },
-                    { title: '入口规则链', dataIndex: 'entry', width: 140, render: (v: string) => <span className="mono">{v}</span> },
+                    {
+                      title: '运行连接 / 参数',
+                      render: (_, r) => {
+                        const live = overview?.listeners.find((x) => x.id === r.id);
+                        return (
+                          <Space size={6}>
+                            <Tag color={live?.active ? 'green' : 'default'}>
+                              {live?.active ? '运行中' : '未绑定'}
+                            </Tag>
+                            {live && <span className="numeric">活跃连接 {live.active_conns}</span>}
+                            {r.url_path && <span className="mono">{r.url_path}</span>}
+                          </Space>
+                        );
+                      },
+                    },
                     {
                       title: '操作',
-                      key: 'ops',
-                      width: 80,
+                      width: 160,
                       render: (_, r) => (
-                        <Button
-                          className="rigel-btn rigel-btn-danger"
-                          size="small"
-                          icon={<Trash2 size={12} />}
-                          onClick={() =>
-                            saveListeners(
-                              (configRes?.config.listeners ?? []).filter((l) => l.tag !== r.tag),
-                            )
-                          }
-                        />
+                        <Space size={6}>
+                          <Button
+                            size="small"
+                            className="rigel-btn"
+                            onClick={() =>
+                              setListenerModal({
+                                open: true,
+                                isEdit: true,
+                                editing: structuredClone(r),
+                              })
+                            }
+                          >
+                            编辑
+                          </Button>
+                          <Button
+                            size="small"
+                            className="rigel-btn rigel-btn-danger"
+                            onClick={() =>
+                              Modal.confirm({
+                                title: `删除监听端口 ${r.id}`,
+                                content: `确认停止并移除 ${r.protocol.toUpperCase()} ${r.listen}？`,
+                                onOk: () => {
+                                  const next = structuredClone(config);
+                                  next.listeners = next.listeners.filter((x) => x.id !== r.id);
+                                  return onSaveConfig(next, true);
+                                },
+                              })
+                            }
+                          >
+                            删除
+                          </Button>
+                        </Space>
                       ),
                     },
                   ]}
                 />
+              </>
+            ),
+          },
+          {
+            key: 'global',
+            label: (
+              <Space size={6}>
+                <Sliders size={14} />
+                <span>全局参数</span>
+              </Space>
+            ),
+            children: (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14, maxWidth: 680 }}>
+                <div>
+                  <div style={{ fontSize: 12.5, color: 'var(--muted)', marginBottom: 4 }}>
+                    ANY 查询策略
+                  </div>
+                  <Select
+                    style={{ width: 280 }}
+                    value={serverDraft.server.any_policy}
+                    onChange={(v) =>
+                      setServerDraft({
+                        ...serverDraft,
+                        server: { ...serverDraft.server, any_policy: v },
+                      })
+                    }
+                    options={[
+                      { value: 'refuse', label: '直接拒答 REFUSED（推荐，同 BIND 9 默认）' },
+                      { value: 'udp_tc', label: 'UDP 回空 TC=1 强制切 TCP' },
+                      { value: 'allow', label: '允许通过（出站走 TCP）' },
+                    ]}
+                  />
+                </div>
+                <Space>
+                  <Switch
+                    checked={serverDraft.server.block_non_in_recursion}
+                    onChange={(v) =>
+                      setServerDraft({
+                        ...serverDraft,
+                        server: { ...serverDraft.server, block_non_in_recursion: v },
+                      })
+                    }
+                  />
+                  <span>拦截非 IN 类（CH / HS）递归查询</span>
+                </Space>
+                <Space wrap>
+                  <InputNumber
+                    addonBefore="入站最大并发"
+                    min={64}
+                    value={serverDraft.server.max_inflight_queries}
+                    onChange={(v) =>
+                      setServerDraft({
+                        ...serverDraft,
+                        server: { ...serverDraft.server, max_inflight_queries: v ?? 4096 },
+                      })
+                    }
+                  />
+                  <InputNumber
+                    addonBefore="出站最大并发"
+                    min={64}
+                    value={serverDraft.server.max_outbound_inflight}
+                    onChange={(v) =>
+                      setServerDraft({
+                        ...serverDraft,
+                        server: { ...serverDraft.server, max_outbound_inflight: v ?? 2048 },
+                      })
+                    }
+                  />
+                  <InputNumber
+                    addonBefore="TCP 空闲超时"
+                    addonAfter="秒"
+                    min={5}
+                    value={serverDraft.server.tcp_idle_timeout_secs}
+                    onChange={(v) =>
+                      setServerDraft({
+                        ...serverDraft,
+                        server: { ...serverDraft.server, tcp_idle_timeout_secs: v ?? 30 },
+                      })
+                    }
+                  />
+                  <InputNumber
+                    addonBefore="TCP 流水线并发"
+                    min={1}
+                    max={128}
+                    value={serverDraft.server.max_tcp_pipeline_inflight}
+                    onChange={(v) =>
+                      setServerDraft({
+                        ...serverDraft,
+                        server: { ...serverDraft.server, max_tcp_pipeline_inflight: v ?? 16 },
+                      })
+                    }
+                  />
+                </Space>
+                <div>
+                  <div style={{ fontSize: 12.5, color: 'var(--muted)', marginBottom: 4 }}>
+                    Bootstrap DNS（用于解析 DoH / DoT / DoQ 域名上游）
+                  </div>
+                  <Select
+                    mode="tags"
+                    style={{ width: '100%' }}
+                    value={serverDraft.server.bootstrap_dns}
+                    onChange={(vals) =>
+                      setServerDraft({
+                        ...serverDraft,
+                        server: { ...serverDraft.server, bootstrap_dns: vals },
+                      })
+                    }
+                  />
+                </div>
+                <Space wrap>
+                  <Select
+                    style={{ width: 160 }}
+                    value={serverDraft.log.level}
+                    onChange={(v) =>
+                      setServerDraft({ ...serverDraft, log: { ...serverDraft.log, level: v } })
+                    }
+                    options={['error', 'warn', 'info', 'debug', 'trace'].map((l) => ({
+                      value: l,
+                      label: `日志级别：${l}`,
+                    }))}
+                  />
+                </Space>
+                <div>
+                  <div style={{ fontSize: 12.5, color: 'var(--muted)', marginBottom: 4 }}>
+                    管理接口允许的 CORS 来源（留空则仅同源）
+                  </div>
+                  <Select
+                    mode="tags"
+                    style={{ width: '100%' }}
+                    value={serverDraft.api?.cors_origins ?? []}
+                    onChange={(vals) =>
+                      setServerDraft({
+                        ...serverDraft,
+                        api: {
+                          listen: serverDraft.api?.listen ?? '127.0.0.1:9090',
+                          auth: serverDraft.api?.auth ?? null,
+                          webui_root: serverDraft.api?.webui_root ?? null,
+                          cors_origins: vals,
+                        },
+                      })
+                    }
+                  />
+                </div>
+                <div>
+                  <Button
+                    className="rigel-btn rigel-btn-primary"
+                    icon={<Save size={14} />}
+                    onClick={saveGlobalSettings}
+                  >
+                    保存全局参数
+                  </Button>
+                </div>
               </div>
             ),
           },
           {
             key: 'auth',
-            label: '访问认证',
+            label: (
+              <Space size={6}>
+                <Lock size={14} />
+                <span>访问认证</span>
+              </Space>
+            ),
             children: (
-              <div style={{ display: 'grid', gap: 14, maxWidth: 460 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14, maxWidth: 420 }}>
+                <Space>
                   <Switch checked={authEnabled} onChange={setAuthEnabled} />
-                  <Lock size={15} style={{ color: 'var(--accent)' }} />
-                  <span>启用控制面 Basic Auth 认证</span>
-                </div>
+                  <span>启用管理接口 Basic Auth 认证</span>
+                </Space>
                 {authEnabled && (
                   <>
-                    <div>
-                      <div style={{ marginBottom: 4, fontSize: 13, color: 'var(--muted)' }}>用户名</div>
-                      <Input value={authUser} onChange={(e) => setAuthUser(e.target.value)} />
-                    </div>
-                    <div>
-                      <div style={{ marginBottom: 4, fontSize: 13, color: 'var(--muted)' }}>密码</div>
-                      <Input.Password value={authPass} onChange={(e) => setAuthPass(e.target.value)} />
-                    </div>
+                    <Input
+                      addonBefore="用户名"
+                      value={authUser}
+                      onChange={(e) => setAuthUser(e.target.value)}
+                    />
+                    <Input.Password
+                      addonBefore="密码"
+                      value={authPass}
+                      onChange={(e) => setAuthPass(e.target.value)}
+                    />
                   </>
                 )}
                 <div>
                   <Button
                     className="rigel-btn rigel-btn-primary"
                     icon={<Save size={14} />}
-                    loading={busy}
                     onClick={saveAuth}
                   >
-                    保存认证配置
+                    保存认证设置
                   </Button>
                 </div>
               </div>
@@ -294,65 +476,108 @@ export default function SystemPage({ configRes, overview, onSaved }: Props) {
           },
           {
             key: 'raw',
-            label: '配置源码',
+            label: (
+              <Space size={6}>
+                <FileCode2 size={14} />
+                <span>配置文件</span>
+              </Space>
+            ),
             children: (
-              <div style={{ display: 'grid', gap: 12 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                    <Tag color={overview?.reload.status === 'ok' ? 'green' : 'orange'}>
-                      状态 {overview?.reload.status ?? 'ok'}
-                    </Tag>
-                    <span className="mono" style={{ color: 'var(--faint)' }}>
-                      版本 {(configRes?.version ?? '').slice(0, 12)}
-                    </span>
-                    <span className="numeric" style={{ color: 'var(--faint)', fontSize: 12 }}>
-                      上次重载 {formatUnix(overview?.reload.last_reload_unix)}
-                    </span>
-                  </div>
-                  <div style={{ display: 'flex', gap: 8 }}>
+                  <span className="mono" style={{ color: 'var(--faint)' }}>
+                    {configRes.path} · 版本 {configRes.version.slice(0, 12)}
+                  </span>
+                  <Space>
                     <Button
-                      className="rigel-btn"
                       size="small"
+                      className="rigel-btn"
                       icon={<CheckCircle2 size={13} />}
-                      loading={busy}
+                      loading={validating}
                       onClick={async () => {
-                        const r = await api.validateConfig({ raw: rawText });
-                        if (r.valid) message.success('配置校验通过');
-                        else message.error(r.error ?? '校验失败');
+                        setValidating(true);
+                        try {
+                          const res = await api.validateConfig({ raw: rawJson });
+                          if (res.valid) message.success('静态校验通过');
+                          else message.error(res.error || '配置存在错误');
+                        } finally {
+                          setValidating(false);
+                        }
                       }}
                     >
-                      仅校验
+                      校验配置
                     </Button>
                     <Button
-                      className="rigel-btn rigel-btn-primary"
                       size="small"
+                      className="rigel-btn"
+                      icon={<RefreshCw size={13} />}
+                      onClick={async () => {
+                        await api.reload();
+                        message.success('已从磁盘热重载');
+                        await onRefresh();
+                      }}
+                    >
+                      磁盘热重载
+                    </Button>
+                    <Button
+                      size="small"
+                      className="rigel-btn rigel-btn-primary"
                       icon={<Save size={13} />}
-                      loading={busy}
-                      onClick={() => saveRaw(true)}
+                      onClick={async () => {
+                        try {
+                          await api.putConfig({ raw: rawJson, reload: true });
+                          message.success('已保存并热重载');
+                          await onRefresh();
+                        } catch (err) {
+                          message.error(err instanceof Error ? err.message : '保存失败');
+                        }
+                      }}
                     >
                       保存并热重载
                     </Button>
-                  </div>
+                  </Space>
                 </div>
                 <Input.TextArea
-                  rows={22}
                   className="mono"
-                  value={rawText}
-                  onChange={(e) => setRawText(e.target.value)}
+                  rows={22}
+                  value={rawJson}
+                  onChange={(e) => setRawJson(e.target.value)}
                 />
               </div>
             ),
           },
           {
             key: 'metrics',
-            label: 'Prometheus 指标',
+            label: (
+              <Space size={6}>
+                <Activity size={14} />
+                <span>监控指标</span>
+              </Space>
+            ),
             children: (
-              <div style={{ display: 'grid', gap: 10 }}>
-                <div>
-                  <Button className="rigel-btn" size="small" icon={<RefreshCw size={13} />} onClick={loadMetrics}>
-                    拉取指标
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <Space>
+                  <Button
+                    size="small"
+                    className="rigel-btn"
+                    icon={<RefreshCw size={13} />}
+                    loading={metricsLoading}
+                    onClick={loadMetrics}
+                  >
+                    刷新指标
                   </Button>
-                </div>
+                  <Button
+                    size="small"
+                    className="rigel-btn"
+                    icon={<Copy size={13} />}
+                    onClick={() => {
+                      navigator.clipboard.writeText(metricsText);
+                      message.success('已复制 Prometheus 指标');
+                    }}
+                  >
+                    复制文本
+                  </Button>
+                </Space>
                 <pre
                   className="mono"
                   style={{
@@ -361,11 +586,11 @@ export default function SystemPage({ configRes, overview, onSaved }: Props) {
                     borderRadius: 12,
                     background: 'var(--surface-subtle)',
                     border: '1px solid var(--line)',
-                    maxHeight: 460,
+                    maxHeight: 520,
                     overflow: 'auto',
                   }}
                 >
-                  {metricsText || '点击拉取指标查看 /api/metrics'}
+                  {metricsText || '暂无指标数据'}
                 </pre>
               </div>
             ),
@@ -373,63 +598,174 @@ export default function SystemPage({ configRes, overview, onSaved }: Props) {
         ]}
       />
 
+      {/* Listener Add/Edit Modal */}
       <Modal
-        title="新增 DNS 监听口"
-        open={listenerModal}
-        onCancel={() => setListenerModal(false)}
-        onOk={addListener}
-        okText="保存并启用"
-        cancelText="取消"
+        title={listenerModal.isEdit ? '编辑监听端口' : '新增监听端口'}
+        width={580}
+        open={listenerModal.open}
+        onCancel={() => setListenerModal({ open: false, editing: null, isEdit: false })}
+        onOk={saveListener}
+        okText="保存并热重载"
       >
-        <div style={{ display: 'grid', gap: 12, marginTop: 12 }}>
-          <div>
-            <div style={{ marginBottom: 4, fontSize: 13, color: 'var(--muted)' }}>监听标识</div>
-            <Input value={lTag} onChange={(e) => setLTag(e.target.value)} />
-          </div>
-          <div>
-            <div style={{ marginBottom: 4, fontSize: 13, color: 'var(--muted)' }}>传输协议</div>
-            <Select
-              value={lProto}
-              onChange={setLProto}
-              style={{ width: '100%' }}
-              options={['udp', 'tcp', 'dot', 'doh', 'doq'].map((v) => ({
-                value: v,
-                label: v.toUpperCase(),
-              }))}
+        {listenerModal.editing && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <Space wrap>
+              <Input
+                addonBefore="ID"
+                disabled={listenerModal.isEdit}
+                style={{ width: 170 }}
+                value={listenerModal.editing.id}
+                onChange={(e) =>
+                  setListenerModal({
+                    ...listenerModal,
+                    editing: { ...listenerModal.editing!, id: e.target.value },
+                  })
+                }
+              />
+              <Select
+                style={{ width: 175 }}
+                value={listenerModal.editing.protocol}
+                onChange={(v) =>
+                  setListenerModal({
+                    ...listenerModal,
+                    editing: { ...listenerModal.editing!, protocol: v },
+                  })
+                }
+                options={PROTOCOL_OPTIONS}
+              />
+              <Select
+                style={{ width: 170 }}
+                value={listenerModal.editing.workflow}
+                onChange={(v) =>
+                  setListenerModal({
+                    ...listenerModal,
+                    editing: { ...listenerModal.editing!, workflow: v },
+                  })
+                }
+                options={mainWorkflows.map((w) => ({ value: w.id, label: w.name || w.id }))}
+              />
+            </Space>
+            <Input
+              addonBefore="监听地址"
+              placeholder="[::]:53 或 0.0.0.0:5353 或 127.0.0.1:8443"
+              value={listenerModal.editing.listen}
+              onChange={(e) =>
+                setListenerModal({
+                  ...listenerModal,
+                  editing: { ...listenerModal.editing!, listen: e.target.value },
+                })
+              }
             />
+            {['dot', 'doh', 'doh3', 'doq'].includes(listenerModal.editing.protocol) && (
+              <>
+                <Input
+                  addonBefore="TLS 证书路径"
+                  placeholder="/etc/rigel/cert.pem"
+                  value={listenerModal.editing.tls_cert ?? ''}
+                  onChange={(e) =>
+                    setListenerModal({
+                      ...listenerModal,
+                      editing: { ...listenerModal.editing!, tls_cert: e.target.value || null },
+                    })
+                  }
+                />
+                <Input
+                  addonBefore="TLS 私钥路径"
+                  placeholder="/etc/rigel/key.pem"
+                  value={listenerModal.editing.tls_key ?? ''}
+                  onChange={(e) =>
+                    setListenerModal({
+                      ...listenerModal,
+                      editing: { ...listenerModal.editing!, tls_key: e.target.value || null },
+                    })
+                  }
+                />
+              </>
+            )}
+            {['doh', 'doh3'].includes(listenerModal.editing.protocol) && (
+              <>
+                <Input
+                  addonBefore="URL 路径"
+                  placeholder="/dns-query"
+                  value={listenerModal.editing.url_path ?? ''}
+                  onChange={(e) =>
+                    setListenerModal({
+                      ...listenerModal,
+                      editing: { ...listenerModal.editing!, url_path: e.target.value || null },
+                    })
+                  }
+                />
+                <Select
+                  mode="tags"
+                  placeholder="受信任反向代理 CIDR（用于解析 X-Forwarded-For）"
+                  value={listenerModal.editing.trusted_proxies ?? []}
+                  onChange={(vals) =>
+                    setListenerModal({
+                      ...listenerModal,
+                      editing: { ...listenerModal.editing!, trusted_proxies: vals },
+                    })
+                  }
+                />
+              </>
+            )}
+            <Space wrap>
+              {listenerModal.editing.protocol === 'udp' && (
+                <InputNumber
+                  addonBefore="UDP Workers"
+                  min={0}
+                  max={64}
+                  value={listenerModal.editing.udp_workers ?? 0}
+                  onChange={(v) =>
+                    setListenerModal({
+                      ...listenerModal,
+                      editing: { ...listenerModal.editing!, udp_workers: v ?? 0 },
+                    })
+                  }
+                />
+              )}
+              {listenerModal.editing.protocol !== 'udp' && (
+                <>
+                  <InputNumber
+                    addonBefore="总连接上限"
+                    min={16}
+                    value={listenerModal.editing.max_conns ?? 1024}
+                    onChange={(v) =>
+                      setListenerModal({
+                        ...listenerModal,
+                        editing: { ...listenerModal.editing!, max_conns: v ?? 1024 },
+                      })
+                    }
+                  />
+                  <InputNumber
+                    addonBefore="单 IP 上限"
+                    min={1}
+                    value={listenerModal.editing.max_conns_per_ip ?? 64}
+                    onChange={(v) =>
+                      setListenerModal({
+                        ...listenerModal,
+                        editing: { ...listenerModal.editing!, max_conns_per_ip: v ?? 64 },
+                      })
+                    }
+                  />
+                </>
+              )}
+              {['dot', 'doh', 'doh3', 'doq'].includes(listenerModal.editing.protocol) && (
+                <Space>
+                  <Switch
+                    checked={listenerModal.editing.pad_encrypted ?? true}
+                    onChange={(v) =>
+                      setListenerModal({
+                        ...listenerModal,
+                        editing: { ...listenerModal.editing!, pad_encrypted: v },
+                      })
+                    }
+                  />
+                  <span>RFC 8467 加密报文填充</span>
+                </Space>
+              )}
+            </Space>
           </div>
-          <div>
-            <div style={{ marginBottom: 4, fontSize: 13, color: 'var(--muted)' }}>绑定地址（IPv4 或 [IPv6]:端口）</div>
-            <Input value={lAddr} onChange={(e) => setLAddr(e.target.value)} placeholder="0.0.0.0:53 或 [::]:53" />
-          </div>
-          {(lProto === 'dot' || lProto === 'doq') && (
-            <>
-              <div>
-                <div style={{ marginBottom: 4, fontSize: 13, color: 'var(--muted)' }}>TLS 证书路径 (PEM)</div>
-                <Input value={lCert} onChange={(e) => setLCert(e.target.value)} placeholder="/etc/rigel/cert.pem" />
-              </div>
-              <div>
-                <div style={{ marginBottom: 4, fontSize: 13, color: 'var(--muted)' }}>TLS 私钥路径 (PEM)</div>
-                <Input value={lKey} onChange={(e) => setLKey(e.target.value)} placeholder="/etc/rigel/key.pem" />
-              </div>
-            </>
-          )}
-          {lProto === 'doh' && (
-            <div>
-              <div style={{ marginBottom: 4, fontSize: 13, color: 'var(--muted)' }}>DoH 路径</div>
-              <Input value={lPath} onChange={(e) => setLPath(e.target.value)} placeholder="/dns-query" />
-            </div>
-          )}
-          <div>
-            <div style={{ marginBottom: 4, fontSize: 13, color: 'var(--muted)' }}>入口规则链</div>
-            <Select
-              value={lEntry}
-              onChange={setLEntry}
-              style={{ width: '100%' }}
-              options={actions.map((a) => ({ value: a.tag, label: a.tag }))}
-            />
-          </div>
-        </div>
+        )}
       </Modal>
     </div>
   );

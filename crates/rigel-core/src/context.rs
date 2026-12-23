@@ -14,6 +14,7 @@ pub enum Protocol {
     Tcp,
     Dot,
     Doh,
+    Doh3,
     Doq,
 }
 
@@ -24,6 +25,7 @@ impl Protocol {
             Self::Tcp => "tcp",
             Self::Dot => "dot",
             Self::Doh => "doh",
+            Self::Doh3 => "doh3",
             Self::Doq => "doq",
         }
     }
@@ -34,6 +36,7 @@ impl Protocol {
             "tcp" => Self::Tcp,
             "dot" | "tls" => Self::Dot,
             "doh" | "https" | "http" => Self::Doh,
+            "doh3" | "h3" | "http3" => Self::Doh3,
             "doq" | "quic" => Self::Doq,
             _ => return None,
         })
@@ -41,14 +44,14 @@ impl Protocol {
 
     #[inline]
     pub fn is_encrypted(self) -> bool {
-        matches!(self, Self::Dot | Self::Doh | Self::Doq)
+        matches!(self, Self::Dot | Self::Doh | Self::Doh3 | Self::Doq)
     }
 }
 
 /// Immutable inbound transport metadata captured at the listener edge.
 #[derive(Debug, Clone)]
 pub struct IngressMeta {
-    pub listen_tag: Arc<str>,
+    pub listener_id: Arc<str>,
     pub local_addr: SocketAddr,
     pub peer_addr: SocketAddr,
     pub protocol: Protocol,
@@ -59,12 +62,12 @@ pub struct IngressMeta {
 
 impl IngressMeta {
     pub fn simple(
-        listen_tag: impl Into<Arc<str>>,
+        listener_id: impl Into<Arc<str>>,
         peer_addr: SocketAddr,
         protocol: Protocol,
     ) -> Self {
         Self {
-            listen_tag: listen_tag.into(),
+            listener_id: listener_id.into(),
             local_addr: SocketAddr::from(([0, 0, 0, 0], 53)),
             peer_addr: normalize_v4_mapped(peer_addr),
             protocol,
@@ -98,26 +101,18 @@ pub fn normalize_v4_mapped(addr: SocketAddr) -> SocketAddr {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExecStep {
-    /// Continue to next instruction in current sequence.
-    Next,
-    /// Stop current sequence immediately (accept / short-circuit).
-    Stop,
-    /// Return control to caller sequence.
-    Return,
-}
-
+/// Execution hop recorded for visual workflow path highlighting and query debugging.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TraceEvent {
-    pub sequence: String,
-    pub plugin: String,
-    pub kind: String,
+pub struct TraceHop {
+    pub workflow: String,
+    pub node_id: String,
+    pub node_type: String,
+    pub out_port: String,
     pub detail: String,
     pub elapsed_us: u64,
 }
 
-/// Mutable per-query state shared across all Rule and Action atomic plugins.
+/// Mutable per-query state passed through the compiled 8-node DAG workflow.
 #[derive(Debug, Clone)]
 pub struct QueryContext {
     pub ingress: IngressMeta,
@@ -132,20 +127,25 @@ pub struct QueryContext {
     pub qname_lower: Box<str>,
     pub qtype: Option<RecordType>,
     pub qclass: Option<DNSClass>,
-    /// Set to `true` only when a client-dimension rule actually matches, preventing
-    /// client-specific answers from polluting shared cache entries.
+    /// Resolved LAN device display name if known.
+    pub device_name: Option<Arc<str>>,
+    /// Set when a client-dimension condition matched, preventing cross-client cache pollution.
     pub client_scoped: bool,
+    /// Set by degraded failover or poison-retry branches so enclosing Cache nodes never store it.
+    pub skip_parent_cache: bool,
+    /// Set by `Respond(drop)` or RRL silent drop on UDP.
+    pub drop_response: bool,
     pub recursion_depth: u8,
     pub marks: AHashSet<u32>,
     pub cache_hit: bool,
     pub bypass_cache: bool,
     pub single_upstream_probe: bool,
-    pub upstream_tag: Option<Arc<str>>,
+    pub upstream_id: Option<Arc<str>>,
     pub upstream_rtt_ms: Option<u32>,
     pub route_label: Option<String>,
     pub blocked: bool,
     pub trace_enabled: bool,
-    pub trace: Vec<TraceEvent>,
+    pub trace: Vec<TraceHop>,
     pub started_at: Instant,
 }
 
@@ -163,13 +163,16 @@ impl QueryContext {
             qname_lower,
             qtype,
             qclass,
+            device_name: None,
             client_scoped: false,
+            skip_parent_cache: false,
+            drop_response: false,
             recursion_depth: 0,
             marks: AHashSet::new(),
             cache_hit: false,
             bypass_cache: false,
             single_upstream_probe: false,
-            upstream_tag: None,
+            upstream_id: None,
             upstream_rtt_ms: None,
             route_label: None,
             blocked: false,
@@ -183,15 +186,16 @@ impl QueryContext {
         let mut copy = Self::new(self.ingress.clone(), request);
         copy.marks = self.marks.clone();
         copy.bypass_cache = self.bypass_cache;
+        copy.skip_parent_cache = self.skip_parent_cache;
         copy.single_upstream_probe = self.single_upstream_probe;
         copy.client_scoped = self.client_scoped;
+        copy.device_name = self.device_name.clone();
         copy.recursion_depth = self.recursion_depth;
         copy.trace_enabled = self.trace_enabled;
         copy.allow_wire_fastpath = false;
         copy
     }
 
-    /// Re-sync cached QNAME/QTYPE/QCLASS metadata after mutating `ctx.request`.
     pub fn refresh_query_meta(&mut self) {
         let (qname_lower, qtype, qclass) = extract_query_meta(&self.request);
         self.qname_lower = qname_lower;
@@ -199,7 +203,6 @@ impl QueryContext {
         self.qclass = qclass;
     }
 
-    /// Merge the outcome of a speculative/fallback branch back into this context.
     pub fn merge_from_branch(&mut self, branch: QueryContext) {
         self.response = branch.response;
         self.wire_response = branch.wire_response;
@@ -207,15 +210,17 @@ impl QueryContext {
         self.wire_answer_summary = branch.wire_answer_summary;
         self.marks = branch.marks;
         self.cache_hit = branch.cache_hit;
-        self.upstream_tag = branch.upstream_tag;
+        self.upstream_id = branch.upstream_id;
         self.upstream_rtt_ms = branch.upstream_rtt_ms;
         self.route_label = branch.route_label;
         self.blocked = branch.blocked;
+        self.drop_response = branch.drop_response;
         self.client_scoped |= branch.client_scoped;
+        self.skip_parent_cache |= branch.skip_parent_cache;
         if self.trace_enabled {
-            for ev in branch.trace {
+            for hop in branch.trace {
                 if self.trace.len() < 128 {
-                    self.trace.push(ev);
+                    self.trace.push(hop);
                 } else {
                     break;
                 }
@@ -223,7 +228,6 @@ impl QueryContext {
         }
     }
 
-    /// Lazily decode `wire_response` into `response` if an outer middleware inspects/mutates it.
     pub fn ensure_decoded_response(&mut self) -> Option<&mut Message> {
         if self.response.is_none()
             && let Some(wire) = self.wire_response.take()
@@ -234,13 +238,22 @@ impl QueryContext {
         self.response.as_mut()
     }
 
-    /// Clear any cached wire representation when `self.response` is set or modified.
     #[inline]
     pub fn set_response(&mut self, response: Message) {
         self.wire_response = None;
         self.wire_rcode = None;
         self.wire_answer_summary = None;
+        self.drop_response = false;
         self.response = Some(response);
+    }
+
+    #[inline]
+    pub fn clear_response(&mut self) {
+        self.response = None;
+        self.wire_response = None;
+        self.wire_rcode = None;
+        self.wire_answer_summary = None;
+        self.drop_response = false;
     }
 
     #[inline]
@@ -270,15 +283,6 @@ impl QueryContext {
     }
 
     #[inline]
-    pub fn first_qname_normalized(&self) -> Option<String> {
-        if self.qname_lower.is_empty() {
-            None
-        } else {
-            Some(self.qname_lower.to_string())
-        }
-    }
-
-    #[inline]
     pub fn first_qtype(&self) -> Option<RecordType> {
         self.qtype
     }
@@ -288,18 +292,20 @@ impl QueryContext {
         self.qclass
     }
 
-    pub fn record_trace(
+    pub fn record_hop(
         &mut self,
-        sequence: impl Into<String>,
-        plugin: impl Into<String>,
-        kind: impl Into<String>,
+        workflow: impl Into<String>,
+        node_id: impl Into<String>,
+        node_type: impl Into<String>,
+        out_port: impl Into<String>,
         detail: impl Into<String>,
     ) {
         if self.trace_enabled && self.trace.len() < 128 {
-            self.trace.push(TraceEvent {
-                sequence: sequence.into(),
-                plugin: plugin.into(),
-                kind: kind.into(),
+            self.trace.push(TraceHop {
+                workflow: workflow.into(),
+                node_id: node_id.into(),
+                node_type: node_type.into(),
+                out_port: out_port.into(),
                 detail: detail.into(),
                 elapsed_us: self.started_at.elapsed().as_micros().min(u64::MAX as u128) as u64,
             });

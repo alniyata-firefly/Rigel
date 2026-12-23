@@ -1,6 +1,6 @@
 {
   "name": "rigel-webui",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
@@ -10,6 +10,7 @@
     "preview": "vite preview --host 0.0.0.0"
   },
   "dependencies": {
+    "@xyflow/react": "^13.1.0",
     "antd": "6.6.6",
     "lucide-react": "1.59.0",
     "react": "19.3.1",
