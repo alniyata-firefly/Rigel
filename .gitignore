@@ -1,0 +1,10 @@
+/target
+/dev-preview
+/webui/node_modules
+/webui/dist
+*.tmp
+*.cache
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store

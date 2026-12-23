@@ -1,0 +1,21 @@
+[package]
+name = "rigel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rigel"
+path = "src/main.rs"
+
+[dependencies]
+rigel-proto = { path = "../rigel-proto" }
+rigel-core = { path = "../rigel-core" }
+rigel-net = { path = "../rigel-net" }
+rigel-plugins = { path = "../rigel-plugins" }
+rigel-api = { path = "../rigel-api" }
+clap.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

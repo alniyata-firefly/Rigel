@@ -1,0 +1,32 @@
+@font-face {
+  font-family: 'Rigel Inter';
+  src: local('Inter Variable'), url('./assets/inter-ascii.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0020-007E, U+00B7, U+2013-2014, U+2026, U+2192, U+21C4;
+}
+
+@font-face {
+  font-family: 'Rigel HarmonyOS Sans SC';
+  src: local('HarmonyOS Sans SC'), local('鸿蒙黑体'), url('./assets/HarmonyOS-Sans-SC.ttf') format('truetype');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+2E80-2EFF, U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF00-FFEF;
+}
+
+:root {
+  --font-ui: 'Rigel Inter', 'Rigel HarmonyOS Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'Rigel Inter', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--font-ui);
+  font-optical-sizing: auto;
+}
+
+body,
+button,
+input,
+textarea,
+select {
+  font-family: var(--font-ui);
+}

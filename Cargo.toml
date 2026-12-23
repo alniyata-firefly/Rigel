@@ -1,0 +1,73 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rigel-proto",
+    "crates/rigel-core",
+    "crates/rigel-net",
+    "crates/rigel-plugins",
+    "crates/rigel-api",
+    "crates/rigel",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Alniyata <alniyata-firefly@users.noreply.github.com>"]
+
+[workspace.dependencies]
+ahash = "0.8"
+arc-swap = "1.9"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["json", "query", "macros"] }
+base64 = "0.22"
+bytes = "1.12"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive"] }
+dashmap = "6.2"
+futures = "0.3"
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+hex = "0.4"
+hickory-proto = "0.25.2"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
+ipnet = { version = "2.12", features = ["serde"] }
+libc = "0.2"
+quinn = { version = "0.11", default-features = false, features = ["bloom", "log", "runtime-tokio", "rustls-ring"] }
+rand = "0.10"
+regex = "1.12"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2", "json"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
+rust-embed = "8.12"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+smallvec = "1"
+socket2 = { version = "0.6", features = ["all"] }
+subtle = "2.6"
+sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+tempfile = "3.27"
+thiserror = "2"
+tokio = { version = "1.54", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+webpki-roots = "0.26"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

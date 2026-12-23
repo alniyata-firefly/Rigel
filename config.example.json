@@ -1,0 +1,225 @@
+{
+  "log": {
+    "level": "info"
+  },
+  "server": {
+    "any_policy": "refuse",
+    "max_inflight_queries": 4096,
+    "max_outbound_inflight": 2048,
+    "block_non_in_recursion": true
+  },
+  "api": {
+    "listen": "127.0.0.1:19299"
+  },
+  "listeners": [
+    { "tag": "dns_udp", "protocol": "udp", "listen": ":5353", "entry": "main" },
+    { "tag": "dns_tcp", "protocol": "tcp", "listen": ":5353", "entry": "main" }
+  ],
+  "plugins": [
+    {
+      "tag": "recorder",
+      "type": "query_recorder",
+      "args": {
+        "storage": "memory",
+        "ring_size": 2000,
+        "retention_days": 90,
+        "enable_trace": true
+      }
+    },
+    {
+      "tag": "lan_hosts",
+      "type": "local_discovery",
+      "args": {
+        "domain_suffix": "lan",
+        "hosts_files": ["/etc/hosts"],
+        "static_devices": {
+          "192.0.2.1": "gateway"
+        },
+        "ttl": 60,
+        "block_private_ptr": true,
+        "block_unqualified": true
+      }
+    },
+    {
+      "tag": "ad_rules",
+      "type": "adguard_rule",
+      "args": {
+        "rules": [],
+        "files": [],
+        "subscriptions": [],
+        "update_interval_secs": 86400
+      }
+    },
+    {
+      "tag": "cname_ad_check",
+      "type": "cname_cloaking",
+      "args": { "rules": ["ad_rules"] }
+    },
+    {
+      "tag": "rebind_check",
+      "type": "resp_ip_class",
+      "args": { "classes": ["private", "loopback", "link_local"], "mode": "any" }
+    },
+    {
+      "tag": "reject_ad",
+      "type": "reject",
+      "args": { "rcode": "NXDOMAIN", "ede_code": "blocked", "ede_text": "blocked by adguard rule" }
+    },
+    {
+      "tag": "reject_rebind",
+      "type": "reject",
+      "args": { "rcode": "REFUSED", "ede_code": "filtered", "ede_text": "dns rebinding protection" }
+    },
+    {
+      "tag": "domain_rules",
+      "type": "domain_classifier",
+      "args": {
+        "default_group": "cn"
+      }
+    },
+    {
+      "tag": "is_foreign",
+      "type": "domain_group",
+      "args": { "classifier": "domain_rules", "group": "foreign" }
+    },
+    {
+      "tag": "learned_foreign",
+      "type": "dynamic_domain_set",
+      "args": { "ttl_secs": 3600, "max_entries": 4096 }
+    },
+    {
+      "tag": "cn_forward",
+      "type": "forward",
+      "args": {
+        "concurrent": 2,
+        "response_selection": "prefer_positive",
+        "ecs_refresh_secs": 0,
+        "upstreams": [
+          { "tag": "alidns", "addr": "223.5.5.5:53", "timeout_secs": 3 },
+          { "tag": "dnspod", "addr": "119.29.29.29:53", "timeout_secs": 3 }
+        ]
+      }
+    },
+    {
+      "tag": "foreign_forward",
+      "type": "forward",
+      "args": {
+        "concurrent": 2,
+        "response_selection": "prefer_positive",
+        "ecs_refresh_secs": 0,
+        "upstreams": [
+          { "tag": "cloudflare", "addr": "1.1.1.1:53", "timeout_secs": 3 },
+          { "tag": "google", "addr": "8.8.8.8:53", "timeout_secs": 3 }
+        ]
+      }
+    },
+    {
+      "tag": "cn_cache",
+      "type": "cache",
+      "args": {
+        "max_memory_mb": 128,
+        "max_entries": 100000,
+        "nodata_fallback_ttl_secs": 30,
+        "failure_ttl_secs": 5,
+        "min_ttl_secs": 1,
+        "max_ttl_secs": 86400
+      }
+    },
+    {
+      "tag": "foreign_cache",
+      "type": "cache",
+      "args": {
+        "max_memory_mb": 128,
+        "max_entries": 100000,
+        "nodata_fallback_ttl_secs": 30,
+        "failure_ttl_secs": 5,
+        "min_ttl_secs": 1,
+        "max_ttl_secs": 86400
+      }
+    },
+    {
+      "tag": "cn_selector",
+      "type": "ip_selector",
+      "args": {
+        "mode": "best_within_budget",
+        "probe_ports": [443, 80],
+        "probe_timeout_ms": 1200,
+        "budget_ms": 160,
+        "cache_ttl_secs": 300,
+        "fail_ttl_secs": 30,
+        "max_concurrent_probes": 64,
+        "max_results": 4,
+        "dnssec_policy": "skip"
+      }
+    },
+    {
+      "tag": "dualstack",
+      "type": "smart_dualstack",
+      "args": {
+        "mode": "dual",
+        "latency_threshold_ms": 30,
+        "cache_size": 4096
+      }
+    },
+    {
+      "tag": "ttl_15s",
+      "type": "ttl",
+      "args": { "min": 1, "max": 15 }
+    },
+    {
+      "tag": "cn_seq",
+      "type": "sequence",
+      "args": [
+        { "exec": "$dualstack" },
+        { "exec": "$cn_cache" },
+        { "exec": "$cn_selector" },
+        { "exec": "$cn_forward" }
+      ]
+    },
+    {
+      "tag": "cn_degraded_seq",
+      "type": "sequence",
+      "args": [
+        { "exec": "$cn_forward" },
+        { "exec": "$ttl_15s" }
+      ]
+    },
+    {
+      "tag": "foreign_seq",
+      "type": "sequence",
+      "args": [
+        { "exec": "$foreign_cache" },
+        { "exec": "$foreign_forward" }
+      ]
+    },
+    {
+      "tag": "foreign_safe",
+      "type": "health_fallback",
+      "args": {
+        "primary": "foreign_seq",
+        "secondary": "cn_degraded_seq",
+        "failure_threshold": 3,
+        "recovery_successes": 2,
+        "probe_interval_secs": 15,
+        "max_backoff_secs": 120,
+        "probe_domain": "www.gstatic.com",
+        "timeout_ms": 3000,
+        "bypass_secondary_cache": true
+      }
+    },
+    {
+      "tag": "main",
+      "type": "sequence",
+      "args": [
+        { "exec": "$recorder" },
+        { "exec": "$lan_hosts" },
+        { "matches": ["$ad_rules"], "exec": "$reject_ad" },
+        { "matches": ["$learned_foreign"], "exec": "goto $foreign_safe" },
+        { "matches": ["$is_foreign"], "exec": "goto $foreign_safe" },
+        { "exec": "$cn_seq" },
+        { "matches": ["$cname_ad_check"], "exec": "$reject_ad" },
+        { "matches": ["$rebind_check"], "exec": "$reject_rebind" }
+      ]
+    }
+  ]
+}
