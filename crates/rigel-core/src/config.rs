@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use crate::context::Protocol;
 use crate::error::{Result, RigelError};
 
-pub const CONFIG_SCHEMA_VERSION: &str = "0.1.0";
+pub const CONFIG_SCHEMA_VERSION: &str = "0.2.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RigelConfig {
@@ -301,11 +301,13 @@ pub struct DomainSetConfig {
     pub default_group: String,
     #[serde(default)]
     pub overrides_file: Option<String>,
-    /// Dynamic learned domain TTL and max entry cap.
+    /// Dynamic learned domain TTL, max entry cap, and state-store persistence toggle.
     #[serde(default = "default_dyn_ttl")]
     pub ttl_secs: u64,
     #[serde(default = "default_dyn_max")]
     pub max_entries: usize,
+    #[serde(default = "default_true")]
+    pub persist_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -412,11 +414,14 @@ pub struct CacheConfig {
     pub nodata_fallback_ttl_secs: u32,
     #[serde(default)]
     pub failure_ttl_secs: u32,
-    /// Active hot-entry prefetch while still unexpired (NEVER Serve-Stale!).
+    /// Active hot-entry prefetch while still unexpired.
     #[serde(default)]
     pub prefetch_enabled: bool,
     #[serde(default = "default_prefetch_min_hits")]
     pub prefetch_min_hits: u64,
+    /// Optional RFC 8767 Serve-Stale grace window in seconds after TTL expiry (0 = strict TTL).
+    #[serde(default)]
+    pub stale_ttl_secs: u32,
     /// Optional disk dump path (not exposed in WebUI per policy).
     #[serde(default)]
     pub dump_file: Option<String>,
@@ -520,9 +525,9 @@ pub struct RemoteLogTargetConfig {
     pub name: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// "syslog_udp" | "syslog_tcp" | "syslog_tls" | "http_json" | "jsonl_file"
+    /// "syslog_udp" | "syslog_tcp" | "syslog_tls" | "http_json" | "victorialogs" | "jsonl_file"
     pub kind: String,
-    /// `host:port` for Syslog, HTTP URL for `http_json`, file path for `jsonl_file`.
+    /// `host:port` for Syslog, HTTP URL for `http_json`/`victorialogs`, file path for `jsonl_file`.
     pub endpoint: String,
     /// "rfc5424" | "rfc3164" | "json"
     #[serde(default = "default_syslog_format")]
@@ -541,6 +546,32 @@ pub struct RemoteLogTargetConfig {
     pub batch_size: usize,
     #[serde(default = "default_flush_ms")]
     pub flush_ms: u64,
+    /// Optional compression for HTTP targets ("none" | "gzip").
+    #[serde(default)]
+    pub compression: String,
+    /// Low-cardinality site & node labels for centralized log targets.
+    #[serde(default)]
+    pub site: Option<String>,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    /// Optional bounded local spool file path when remote target is unreachable.
+    #[serde(default)]
+    pub spool_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteLogReaderConfig {
+    /// "victorialogs"
+    pub kind: String,
+    pub endpoint: String,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub site: Option<String>,
+    #[serde(default)]
+    pub node_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -551,6 +582,9 @@ pub struct LogStoreConfig {
     /// Local storage mode ("sqlite" always-on by default, "memory" legacy fallback).
     #[serde(default = "default_storage")]
     pub storage: String,
+    /// Local SQLite layout: "monthly_sqlite" (default) | "single_sqlite" | "memory_only"
+    #[serde(default = "default_local_log_mode")]
+    pub local_mode: String,
     #[serde(default = "default_ring_size")]
     pub ring_size: usize,
     #[serde(default)]
@@ -559,6 +593,13 @@ pub struct LogStoreConfig {
     pub retention_days: u32,
     #[serde(default = "default_true")]
     pub restore_stats_on_start: bool,
+    /// Trace persistence policy: "errors_or_slow" (default) | "all" | "none"
+    #[serde(default = "default_trace_persist_mode")]
+    pub trace_persist_mode: String,
+    #[serde(default = "default_slow_query_ms")]
+    pub slow_query_ms: f64,
+    #[serde(default)]
+    pub remote_reader: Option<RemoteLogReaderConfig>,
     #[serde(default)]
     pub remote_targets: Vec<RemoteLogTargetConfig>,
     #[serde(default)]
@@ -745,9 +786,12 @@ pub enum NodeConfig {
         /// Skip writing responses served by backup upstreams into parent cache nodes.
         #[serde(default = "default_true")]
         skip_cache_on_failover: bool,
-        /// "single" | "race_merge" | "weighted"
+        /// "single" | "race_merge" | "weighted" | "hedged"
         #[serde(default = "default_query_strategy")]
         strategy: String,
+        /// Delay in milliseconds before launching `backup_upstreams` when `strategy == "hedged"`.
+        #[serde(default = "default_hedge_delay_ms")]
+        hedge_delay_ms: u64,
         #[serde(default = "default_agg_window_ms")]
         aggregate_window_ms: u64,
         #[serde(default = "default_max_merge_ips")]
@@ -764,6 +808,8 @@ pub enum NodeConfig {
         #[serde(default)]
         redirect: HashMap<String, String>,
         #[serde(default)]
+        redirect_files: Vec<String>,
+        #[serde(default)]
         ecs: Option<EcsTransformConfig>,
         #[serde(default)]
         strip_edns_codes: Vec<u16>,
@@ -771,6 +817,8 @@ pub enum NodeConfig {
         max_udp_payload: Option<u16>,
         #[serde(default)]
         drop_resp: bool,
+        #[serde(default)]
+        flatten_cname: bool,
         #[serde(default)]
         filter_rdata: Option<FilterRdataTransformConfig>,
         #[serde(default)]
@@ -789,6 +837,8 @@ pub enum NodeConfig {
         bypass_cache: bool,
         #[serde(default)]
         learn_domain_set_id: Option<String>,
+        #[serde(default)]
+        learn_domain_set_ids: Vec<String>,
         #[serde(default)]
         learn_reason: Option<String>,
         #[serde(default)]
@@ -1069,6 +1119,18 @@ fn default_syslog_app_name() -> String {
 }
 fn default_storage() -> String {
     "sqlite".into()
+}
+fn default_local_log_mode() -> String {
+    "monthly_sqlite".into()
+}
+fn default_trace_persist_mode() -> String {
+    "errors_or_slow".into()
+}
+fn default_slow_query_ms() -> f64 {
+    200.0
+}
+fn default_hedge_delay_ms() -> u64 {
+    500
 }
 fn default_ring_size() -> usize {
     2000

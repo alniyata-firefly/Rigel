@@ -191,6 +191,10 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
             get(domain_set_learned_get),
         )
         .route(
+            "/resources/domain-sets/{id}/history",
+            get(domain_set_history_get),
+        )
+        .route(
             "/resources/domain-sets/{id}/learned/clear",
             post(domain_set_learned_clear),
         )
@@ -1562,6 +1566,36 @@ async fn domain_set_overrides_put(
         Ok(saved) => Json(saved).into_response(),
         Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
+}
+
+#[derive(Deserialize)]
+struct RouteHistoryQuery {
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default = "default_history_limit")]
+    limit: usize,
+}
+
+fn default_history_limit() -> usize {
+    100
+}
+
+async fn domain_set_history_get(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(id): AxumPath<String>,
+    AxumQuery(q): AxumQuery<RouteHistoryQuery>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    let Some(ds) = engine.resources.domain_sets.get(&id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("domain_set '{id}' not found"));
+    };
+    let items = ds
+        .route_history(q.domain.as_deref(), q.limit.clamp(1, 500))
+        .await;
+    Json(serde_json::json!({ "items": items })).into_response()
 }
 
 async fn domain_set_learned_get(

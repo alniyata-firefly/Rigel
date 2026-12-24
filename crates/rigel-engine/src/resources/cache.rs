@@ -71,6 +71,7 @@ struct CacheEntry {
     ecs_scope: Option<u8>,
     stored_at: Instant,
     expires_at: Instant,
+    stale_until: Instant,
     original_ttl: u32,
     bytes: usize,
     hits: u64,
@@ -134,7 +135,9 @@ pub struct CacheLookupHit {
     pub elapsed_secs: u32,
     pub remaining_ttl: u32,
     pub answer_summary: Arc<str>,
-    /// True when the entry is still valid (unexpired) AND eligible for background prefetch.
+    /// True when the entry is served past primary TTL within `stale_ttl_secs` (RFC 8767).
+    pub is_stale: bool,
+    /// True when the entry is eligible for singleflight background refresh.
     pub should_prefetch: bool,
 }
 
@@ -200,13 +203,17 @@ impl LruStore {
         now: Instant,
         prefetch_enabled: bool,
         prefetch_min_hits: u64,
+        stale_ttl_secs: u32,
     ) -> Option<CacheLookupHit> {
         let &idx = self.index.get(key)?;
-        // STRICT TTL: expired entries are ALWAYS deleted immediately (ZERO Serve-Stale!).
-        let expired = self.nodes[idx]
-            .as_ref()
-            .is_some_and(|n| now >= n.entry.expires_at);
-        if expired {
+        let (expired_primary, expired_stale) = match self.nodes[idx].as_ref() {
+            Some(n) => (
+                now >= n.entry.expires_at,
+                stale_ttl_secs == 0 || now >= n.entry.stale_until,
+            ),
+            None => return None,
+        };
+        if expired_primary && expired_stale {
             self.remove_idx(idx);
             return None;
         }
@@ -216,6 +223,24 @@ impl LruStore {
         }
         let node = self.nodes[idx].as_mut()?;
         node.entry.hits = node.entry.hits.saturating_add(1);
+
+        if expired_primary {
+            // Serve-Stale (RFC 8767): return short 30s TTL while dispatching singleflight refresh.
+            let should_prefetch = !node.entry.prefetch_dispatched;
+            if should_prefetch {
+                node.entry.prefetch_dispatched = true;
+            }
+            return Some(CacheLookupHit {
+                blob: node.entry.blob.clone(),
+                ecs_scope: node.entry.ecs_scope,
+                elapsed_secs: node.entry.original_ttl,
+                remaining_ttl: 30,
+                answer_summary: node.entry.answer_summary.clone(),
+                is_stale: true,
+                should_prefetch,
+            });
+        }
+
         let elapsed = now.saturating_duration_since(node.entry.stored_at).as_secs() as u32;
         let remaining = node.entry.original_ttl.saturating_sub(elapsed).max(1);
 
@@ -236,6 +261,7 @@ impl LruStore {
             elapsed_secs: elapsed,
             remaining_ttl: remaining,
             answer_summary: node.entry.answer_summary.clone(),
+            is_stale: false,
             should_prefetch,
         })
     }
@@ -281,7 +307,7 @@ impl LruStore {
             }
             let is_expired = self.nodes[tail]
                 .as_ref()
-                .is_some_and(|n| now >= n.entry.expires_at);
+                .is_some_and(|n| now >= n.entry.stale_until);
             if is_expired {
                 self.remove_idx(tail);
             } else {
@@ -378,11 +404,12 @@ impl ShardedLru {
         now: Instant,
         prefetch_enabled: bool,
         prefetch_min_hits: u64,
+        stale_ttl_secs: u32,
     ) -> Option<CacheLookupHit> {
         self.shards[self.shard_idx(key)]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(key, now, prefetch_enabled, prefetch_min_hits)
+            .get(key, now, prefetch_enabled, prefetch_min_hits, stale_ttl_secs)
     }
 
     fn insert(&self, key: CacheKey, entry: CacheEntry, now: Instant) {
@@ -472,6 +499,7 @@ pub struct CacheResource {
     pub max_ttl_secs: u32,
     pub prefetch_enabled: bool,
     pub prefetch_min_hits: u64,
+    pub stale_ttl_secs: u32,
     dump_file: Option<String>,
     dump_interval_secs: u64,
     store: Arc<ShardedLru>,
@@ -517,6 +545,7 @@ impl CacheResource {
             max_ttl_secs: max_ttl,
             prefetch_enabled: cfg.prefetch_enabled,
             prefetch_min_hits: cfg.prefetch_min_hits.max(1),
+            stale_ttl_secs: cfg.stale_ttl_secs.min(604_800),
             dump_file: cfg.dump_file.clone(),
             dump_interval_secs: cfg.dump_interval_secs,
             store,
@@ -546,8 +575,13 @@ impl CacheResource {
     }
 
     pub fn lookup(&self, key: &CacheKey, now: Instant) -> Option<CacheLookupHit> {
-        self.store
-            .get(key, now, self.prefetch_enabled, self.prefetch_min_hits)
+        self.store.get(
+            key,
+            now,
+            self.prefetch_enabled,
+            self.prefetch_min_hits,
+            self.stale_ttl_secs,
+        )
     }
 
     pub fn record_hit(&self) {
@@ -585,7 +619,8 @@ impl CacheResource {
         let do_bit = request_do_bit(&ctx.request);
         let rcode_u16 = u16::from(hit.blob.rcode);
 
-        if ctx.allow_wire_fastpath
+        if !hit.is_stale
+            && ctx.allow_wire_fastpath
             && client_ecs.is_none()
             && !do_bit
             && rcode_u16 <= 15
@@ -679,6 +714,7 @@ impl CacheResource {
                         ecs_scope: None,
                         stored_at: now,
                         expires_at: now + Duration::from_secs(ttl as u64),
+                        stale_until: now + Duration::from_secs(ttl as u64),
                         original_ttl: ttl,
                         bytes,
                         hits: 0,
@@ -750,6 +786,8 @@ impl CacheResource {
                     ecs_scope,
                     stored_at: now,
                     expires_at: now + Duration::from_secs(ttl as u64),
+                    stale_until: now
+                        + Duration::from_secs(ttl as u64 + self.stale_ttl_secs as u64),
                     original_ttl: ttl,
                     bytes,
                     hits: 0,
@@ -1042,6 +1080,7 @@ impl CacheResource {
                     ecs_scope: item.ecs_scope,
                     stored_at: now,
                     expires_at: now + Duration::from_secs(rem),
+                    stale_until: now + Duration::from_secs(rem),
                     original_ttl: rem.min(u32::MAX as u64) as u32,
                     bytes,
                     hits: 0,
@@ -1085,4 +1124,66 @@ fn summarize_answers(msg: &Message) -> String {
         .map(|r| r.data().to_string())
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_stale_honors_grace_window_and_strict_zero_default() {
+        let key = CacheKey {
+            qname: "example.com".into(),
+            qtype: 1,
+            qclass: 1,
+            cd_bit: false,
+            do_bit: false,
+            ecs_key: None,
+        };
+        let blob = Arc::new(
+            index_wire_response(Bytes::from_static(&[0u8; 12]), ResponseCode::NoError, false, None)
+                .unwrap(),
+        );
+        let t0 = Instant::now();
+        let entry = CacheEntry {
+            blob,
+            ecs_scope: None,
+            stored_at: t0,
+            expires_at: t0 + Duration::from_secs(10),
+            stale_until: t0 + Duration::from_secs(130),
+            original_ttl: 10,
+            bytes: 128,
+            hits: 0,
+            prefetch_dispatched: false,
+            qname: "example.com".into(),
+            qtype_str: "A".into(),
+            rcode_str: "NOERROR".into(),
+            answer_summary: Arc::from("198.51.100.1"),
+        };
+
+        let store = ShardedLru::new(1024 * 1024, 1024);
+        store.insert(key.clone(), entry.clone(), t0);
+
+        // Strict TTL (stale_ttl_secs = 0): expired at t0 + 15s returns None and evicts.
+        assert!(store.get(&key, t0 + Duration::from_secs(15), false, 3, 0).is_none());
+
+        // Serve-Stale enabled (stale_ttl_secs = 120): returns stale with 30s TTL and triggers prefetch once.
+        store.insert(key.clone(), entry, t0);
+        let hit1 = store
+            .get(&key, t0 + Duration::from_secs(15), false, 3, 120)
+            .expect("stale hit expected");
+        assert!(hit1.is_stale);
+        assert_eq!(hit1.remaining_ttl, 30);
+        assert!(hit1.should_prefetch);
+
+        // Second stale hit while refresh already dispatched does not re-trigger prefetch.
+        let hit2 = store
+            .get(&key, t0 + Duration::from_secs(16), false, 3, 120)
+            .expect("second stale hit expected");
+        assert!(hit2.is_stale);
+        assert!(!hit2.should_prefetch);
+
+        // Beyond stale_until -> evicted.
+        assert!(store.get(&key, t0 + Duration::from_secs(200), false, 3, 120).is_none());
+    }
 }

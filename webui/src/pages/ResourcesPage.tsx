@@ -64,6 +64,8 @@ const SUB_FORMAT_OPTIONS = [
   { value: 'geoip', label: 'v2ray GeoIP (.dat)' },
   { value: 'mmdb', label: 'MaxMind (.mmdb)' },
   { value: 'srs', label: 'Sing-box (.srs)' },
+  { value: 'mrs', label: 'Mihomo (.mrs)' },
+  { value: 'yaml', label: 'Clash YAML (.yaml)' },
   { value: 'china_operator_ip', label: '国内运营商 CIDR' },
 ];
 
@@ -140,6 +142,24 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
     title: string;
     items: DeviceProfile[];
   }>({ open: false, title: '', items: [] });
+  const [historyDrawer, setHistoryDrawer] = useState<{
+    open: boolean;
+    id: string;
+    title: string;
+    filter: string;
+    items: Array<{
+      id: number;
+      set_id: string;
+      domain: string;
+      route_state: string;
+      reason: string;
+      valid_from_ms: number;
+      valid_to_ms?: number | null;
+      expire_at_ms: number;
+      last_seen_ms: number;
+      hits: number;
+    }>;
+  }>({ open: false, id: '', title: '', filter: '', items: [] });
 
   const [cacheModal, setCacheModal] = useState<{ open: boolean; editing: CacheConfig | null }>({
     open: false,
@@ -800,16 +820,34 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                               </Button>
                             )}
                             {r.kind === 'dynamic' && (
-                              <Button
-                                size="small"
-                                className="rigel-btn"
-                                onClick={async () => {
-                                  const res = await api.clearLearned(r.id);
-                                  message.success(`已清空 ${res.cleared} 条动态学习记录`);
-                                }}
-                              >
-                                清空记录
-                              </Button>
+                              <>
+                                <Button
+                                  size="small"
+                                  className="rigel-btn"
+                                  onClick={async () => {
+                                    const res = await api.getDomainSetHistory(r.id, undefined, 100);
+                                    setHistoryDrawer({
+                                      open: true,
+                                      id: r.id,
+                                      title: r.name || r.id,
+                                      filter: '',
+                                      items: res.items,
+                                    });
+                                  }}
+                                >
+                                  变更历史
+                                </Button>
+                                <Button
+                                  size="small"
+                                  className="rigel-btn"
+                                  onClick={async () => {
+                                    const res = await api.clearLearned(r.id);
+                                    message.success(`已清空 ${res.cleared} 条动态学习记录`);
+                                  }}
+                                >
+                                  清空记录
+                                </Button>
+                              </>
                             )}
                             <Button
                               size="small"
@@ -1833,7 +1871,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
               </>
             )}
             {dsModal.editing.kind === 'dynamic' && (
-              <Space>
+              <Space wrap>
                 <InputNumber
                   addonBefore="有效期"
                   addonAfter="秒"
@@ -1854,6 +1892,19 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                     })
                   }
                 />
+                <Space>
+                  <Switch
+                    size="small"
+                    checked={dsModal.editing.persist_enabled ?? true}
+                    onChange={(v) =>
+                      setDsModal({
+                        open: true,
+                        editing: { ...dsModal.editing!, persist_enabled: v },
+                      })
+                    }
+                  />
+                  <span>重启持久化</span>
+                </Space>
               </Space>
             )}
           </div>
@@ -2262,6 +2313,19 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   setCacheModal({
                     open: true,
                     editing: { ...cacheModal.editing!, prefetch_min_hits: v ?? 3 },
+                  })
+                }
+              />
+              <InputNumber
+                min={0}
+                max={604800}
+                addonBefore="乐观缓存宽限"
+                addonAfter="秒"
+                value={cacheModal.editing.stale_ttl_secs ?? 0}
+                onChange={(v) =>
+                  setCacheModal({
+                    open: true,
+                    editing: { ...cacheModal.editing!, stale_ttl_secs: v ?? 0 },
                   })
                 }
               />
@@ -2678,6 +2742,95 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
               title: '发现来源',
               dataIndex: 'source',
               render: (v: string) => <Tag>{DEVICE_SOURCE_LABELS[v] ?? v}</Tag>,
+            },
+          ]}
+        />
+      </Drawer>
+
+      {/* Dynamic Route Learning Chain History Drawer */}
+      <Drawer
+        title={`路由学习变更历史 · ${historyDrawer.title}`}
+        width={760}
+        open={historyDrawer.open}
+        onClose={() =>
+          setHistoryDrawer({ open: false, id: '', title: '', filter: '', items: [] })
+        }
+      >
+        <Space style={{ marginBottom: 12 }}>
+          <Input
+            allowClear
+            style={{ width: 280 }}
+            placeholder="按域名或后缀筛选"
+            value={historyDrawer.filter}
+            onChange={(e) => setHistoryDrawer({ ...historyDrawer, filter: e.target.value })}
+            onPressEnter={async () => {
+              const res = await api.getDomainSetHistory(
+                historyDrawer.id,
+                historyDrawer.filter,
+                150,
+              );
+              setHistoryDrawer((prev) => ({ ...prev, items: res.items }));
+            }}
+          />
+          <Button
+            className="rigel-btn rigel-btn-primary"
+            onClick={async () => {
+              const res = await api.getDomainSetHistory(
+                historyDrawer.id,
+                historyDrawer.filter,
+                150,
+              );
+              setHistoryDrawer((prev) => ({ ...prev, items: res.items }));
+            }}
+          >
+            查询
+          </Button>
+        </Space>
+        <Table
+          size="small"
+          rowKey="id"
+          pagination={{ pageSize: 15 }}
+          dataSource={historyDrawer.items}
+          columns={[
+            {
+              title: '域名',
+              dataIndex: 'domain',
+              render: (v: string) => <span className="mono">{v}</span>,
+            },
+            {
+              title: '状态',
+              width: 90,
+              render: (_, r) =>
+                r.valid_to_ms == null ? (
+                  <Tag color="green">生效中</Tag>
+                ) : (
+                  <Tag>{r.route_state === 'cleared' ? '已清除' : '已切换'}</Tag>
+                ),
+            },
+            { title: '触发原因', dataIndex: 'reason', width: 150 },
+            {
+              title: '命中',
+              dataIndex: 'hits',
+              width: 70,
+              render: (v: number) => <span className="numeric">{formatCount(v)}</span>,
+            },
+            {
+              title: '生效时间',
+              width: 165,
+              render: (_, r) => (
+                <span className="numeric" style={{ fontSize: 12 }}>
+                  {new Date(r.valid_from_ms).toLocaleString()}
+                </span>
+              ),
+            },
+            {
+              title: '结束时间',
+              width: 165,
+              render: (_, r) => (
+                <span className="numeric" style={{ fontSize: 12, color: 'var(--faint)' }}>
+                  {r.valid_to_ms != null ? new Date(r.valid_to_ms).toLocaleString() : '当前有效'}
+                </span>
+              ),
             },
           ]}
         />

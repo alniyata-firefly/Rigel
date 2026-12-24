@@ -16,12 +16,13 @@ pub use config::{
     CacheConfig, ConditionExpr, DomainSetConfig, DomainSetKind, EcsTransformConfig,
     FilterRdataTransformConfig, IpSetConfig, LeafCondition, ListenerConfig, LocalDnsConfig,
     LocalRrConfig, LogConfig, LogStoreConfig, NodeConfig, NodePosition, OptimizerConfig,
-    QueryHealthConfig, RateLimitConfig, RateLimitMode, RemoteLogTargetConfig, ResourcesConfig,
+    QueryHealthConfig, RateLimitConfig, RateLimitMode, RemoteLogReaderConfig,
+    RemoteLogTargetConfig, ResourcesConfig,
     RigelConfig, ServerConfig, SubscriptionSource, SwitchCase, UpstreamGroupConfig,
     UpstreamServerConfig, WeightedUpstreamRef, WorkflowConfig, WorkflowEdge, WorkflowNode,
     config_version, load_config_file, parse_config_str,
 };
-pub use context::{IngressMeta, Protocol, QueryContext, TraceHop};
+pub use context::{IngressMeta, Protocol, QueryContext, QueryRecord, TraceHop};
 pub use dag::{SchemaCatalog, ValidationReport, WorkflowReport, build_schema_catalog, validate_config_graph};
 pub use engine::{DnsEngine, EngineBuilder, ReloadStash};
 pub use error::{Result, RigelError};

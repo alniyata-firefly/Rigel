@@ -112,6 +112,30 @@ pub struct TraceHop {
     pub elapsed_us: u64,
 }
 
+/// Canonical persisted / streamed DNS query audit record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueryRecord {
+    pub id: u64,
+    pub timestamp: String,
+    pub client_ip: String,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    pub protocol: String,
+    pub listener_id: String,
+    pub domain: String,
+    pub qtype: String,
+    pub rcode: String,
+    pub answers: Vec<String>,
+    pub upstream: Option<String>,
+    pub route: Option<String>,
+    pub cache_hit: bool,
+    pub blocked: bool,
+    pub latency_ms: f64,
+    pub ede_codes: Vec<u16>,
+    #[serde(default)]
+    pub trace: Vec<TraceHop>,
+}
+
 /// Mutable per-query state passed through the compiled 8-node DAG workflow.
 #[derive(Debug, Clone)]
 pub struct QueryContext {

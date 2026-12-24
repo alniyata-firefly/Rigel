@@ -121,6 +121,7 @@ export interface DomainSetConfig {
   overrides_file?: string | null;
   ttl_secs?: number;
   max_entries?: number;
+  persist_enabled?: boolean;
 }
 
 export interface IpSetConfig {
@@ -182,6 +183,7 @@ export interface CacheConfig {
   failure_ttl_secs: number;
   prefetch_enabled: boolean;
   prefetch_min_hits: number;
+  stale_ttl_secs?: number;
   dump_file?: string | null;
   dump_interval_secs?: number;
 }
@@ -229,7 +231,14 @@ export interface RemoteLogTargetConfig {
   id: string;
   name: string;
   enabled: boolean;
-  kind: 'syslog_udp' | 'syslog_tcp' | 'syslog_tls' | 'http_json' | 'jsonl_file' | string;
+  kind:
+    | 'syslog_udp'
+    | 'syslog_tcp'
+    | 'syslog_tls'
+    | 'http_json'
+    | 'victorialogs'
+    | 'jsonl_file'
+    | string;
   endpoint: string;
   format: 'rfc5424' | 'rfc3164' | 'json' | string;
   facility: number;
@@ -239,16 +248,33 @@ export interface RemoteLogTargetConfig {
   headers?: Record<string, string>;
   batch_size?: number;
   flush_ms?: number;
+  compression?: string;
+  site?: string | null;
+  node_id?: string | null;
+  spool_path?: string | null;
+}
+
+export interface RemoteLogReaderConfig {
+  kind: string;
+  endpoint: string;
+  token?: string | null;
+  headers?: Record<string, string>;
+  site?: string | null;
+  node_id?: string | null;
 }
 
 export interface LogStoreConfig {
   id: string;
   name: string;
   storage: string;
+  local_mode?: string;
   ring_size: number;
   sqlite_path?: string | null;
   retention_days: number;
   restore_stats_on_start: boolean;
+  trace_persist_mode?: 'errors_or_slow' | 'all' | 'none' | string;
+  slow_query_ms?: number;
+  remote_reader?: RemoteLogReaderConfig | null;
   remote_targets?: RemoteLogTargetConfig[];
   remote_url?: string | null;
   remote_token?: string | null;
@@ -325,6 +351,7 @@ export type NodeConfig =
       backup_upstreams?: WeightedUpstreamRef[];
       skip_cache_on_failover?: boolean;
       strategy: string;
+      hedge_delay_ms?: number;
       aggregate_window_ms?: number;
       max_merge_ips?: number;
       health?: QueryHealthConfig;
@@ -334,10 +361,12 @@ export type NodeConfig =
   | {
       type: 'transform';
       redirect?: Record<string, string>;
+      redirect_files?: string[];
       ecs?: EcsTransformConfig | null;
       strip_edns_codes?: number[];
       max_udp_payload?: number | null;
       drop_resp?: boolean;
+      flatten_cname?: boolean;
       filter_rdata?: FilterRdataTransformConfig | null;
       strip_svcb_params?: string[];
       ttl_min?: number | null;
@@ -347,6 +376,7 @@ export type NodeConfig =
       skip_parent_cache?: boolean;
       bypass_cache?: boolean;
       learn_domain_set_id?: string | null;
+      learn_domain_set_ids?: string[];
       learn_reason?: string | null;
       add_marks?: number[];
       route_label?: string | null;
@@ -816,6 +846,24 @@ export const api = {
     requestJson<{ items: LearnedDomainEntry[] }>(
       `/api/resources/domain-sets/${encodeURIComponent(id)}/learned`,
     ),
+  getDomainSetHistory: (id: string, domain?: string, limit = 100) => {
+    const p = new URLSearchParams({ limit: String(limit) });
+    if (domain?.trim()) p.set('domain', domain.trim());
+    return requestJson<{
+      items: Array<{
+        id: number;
+        set_id: string;
+        domain: string;
+        route_state: string;
+        reason: string;
+        valid_from_ms: number;
+        valid_to_ms?: number | null;
+        expire_at_ms: number;
+        last_seen_ms: number;
+        hits: number;
+      }>;
+    }>(`/api/resources/domain-sets/${encodeURIComponent(id)}/history?${p.toString()}`);
+  },
   clearLearned: (id: string, domain?: string) =>
     requestJson<{ ok: boolean; cleared: number }>(
       `/api/resources/domain-sets/${encodeURIComponent(id)}/learned/clear`,

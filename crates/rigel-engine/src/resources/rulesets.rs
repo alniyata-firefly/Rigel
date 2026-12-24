@@ -28,9 +28,10 @@ use tokio::sync::Notify;
 use tracing::debug;
 
 use crate::resources::geo_formats::{
-    MmdbLookup, parse_cidr_text, parse_singbox_ruleset_json, parse_v2ray_geoip,
-    parse_v2ray_geosite,
+    MmdbLookup, is_mrs_bytes, parse_cidr_text, parse_clash_yaml, parse_mihomo_mrs,
+    parse_singbox_ruleset_json, parse_v2ray_geoip, parse_v2ray_geosite,
 };
+use rigel_storage::{RouteChainRow, RouteMutation, StateStore};
 
 pub type CacheInvalidator = Arc<dyn Fn(Option<&[String]>) + Send + Sync>;
 
@@ -86,6 +87,8 @@ fn sub_cache_path(dir: &Path, url: &str, format: &str) -> PathBuf {
     let ext = match format {
         "geosite" | "geoip" => "dat",
         "mmdb" => "mmdb",
+        "mrs" => "mrs",
+        "yaml" | "yml" | "clash" => "yaml",
         "srs" | "json" => "json",
         _ => "txt",
     };
@@ -100,6 +103,10 @@ fn detect_format(url_or_path: &str, explicit: &str) -> String {
     let lower = url_or_path.to_ascii_lowercase();
     if lower.ends_with(".mmdb") {
         "mmdb".into()
+    } else if lower.ends_with(".mrs") {
+        "mrs".into()
+    } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+        "yaml".into()
     } else if lower.contains("geosite") && lower.ends_with(".dat") {
         "geosite".into()
     } else if lower.contains("geoip") && lower.ends_with(".dat") {
@@ -539,6 +546,16 @@ fn extract_domain_bytes(
         "geosite" => {
             out.extend(parse_v2ray_geosite(bytes, selector)?);
         }
+        "mrs" => {
+            let (doms, _) = parse_mihomo_mrs(bytes)?;
+            out.extend(doms);
+        }
+        "yaml" | "yml" | "clash" => {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| RigelError::Config("Clash YAML rule-set is not valid UTF-8".into()))?;
+            let (doms, _) = parse_clash_yaml(text)?;
+            out.extend(doms);
+        }
         "json" | "srs" => {
             let text = std::str::from_utf8(bytes)
                 .map_err(|_| RigelError::Config("rule-set JSON is not valid UTF-8".into()))?;
@@ -546,6 +563,11 @@ fn extract_domain_bytes(
             out.extend(doms);
         }
         _ => {
+            if is_mrs_bytes(bytes) {
+                let (doms, _) = parse_mihomo_mrs(bytes)?;
+                out.extend(doms);
+                return Ok(out.len().saturating_sub(before));
+            }
             let text = std::str::from_utf8(bytes)
                 .map_err(|_| RigelError::Config("domain list is not valid UTF-8".into()))?;
             for line in text.lines() {
@@ -559,14 +581,25 @@ fn extract_domain_bytes(
     Ok(out.len().saturating_sub(before))
 }
 
+#[derive(Debug, Clone)]
+struct PendingRouteMutation {
+    reason: String,
+    now_ms: i64,
+    expire_at_ms: i64,
+    hits_delta: u64,
+}
+
 pub struct DomainSetResource {
     pub id: String,
     pub kind: DomainSetKind,
     cfg: DomainSetConfig,
     snapshot: Arc<ArcSwap<DomainSetSnapshot>>,
-    dynamic: DashMap<String, DynamicEntry>,
+    dynamic: Arc<DashMap<String, DynamicEntry>>,
     ttl_secs: u64,
     max_entries: usize,
+    persist_enabled: bool,
+    state_store: Arc<RwLock<Option<Arc<dyn StateStore>>>>,
+    pending_routes: Arc<Mutex<HashMap<String, PendingRouteMutation>>>,
     sub_state: Arc<Mutex<HashMap<String, SubRuntimeMeta>>>,
     sync_lock: Arc<tokio::sync::Mutex<()>>,
     write_lock: Mutex<()>,
@@ -612,9 +645,12 @@ impl DomainSetResource {
             kind: cfg.kind,
             cfg: cfg.clone(),
             snapshot: Arc::new(ArcSwap::from_pointee(snap)),
-            dynamic,
+            dynamic: Arc::new(dynamic),
             ttl_secs: cfg.ttl_secs.clamp(60, 86400 * 7),
             max_entries: cfg.max_entries.clamp(64, 65536),
+            persist_enabled: cfg.persist_enabled,
+            state_store: Arc::new(RwLock::new(None)),
+            pending_routes: Arc::new(Mutex::new(HashMap::new())),
             sub_state: Arc::new(Mutex::new(HashMap::new())),
             sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             write_lock: Mutex::new(()),
@@ -622,6 +658,90 @@ impl DomainSetResource {
             running: Arc::new(AtomicBool::new(false)),
             stop_notify: Arc::new(Notify::new()),
         })
+    }
+
+    pub fn attach_state_store(&self, store: Arc<dyn StateStore>) {
+        if let Ok(mut g) = self.state_store.write() {
+            *g = Some(store);
+        }
+    }
+
+    pub async fn restore_from_state_store(&self) {
+        if self.kind != DomainSetKind::Dynamic || !self.persist_enabled {
+            return;
+        }
+        let store = self
+            .state_store
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let Some(store) = store else {
+            return;
+        };
+        let now_ms = unix_now_ms() as i64;
+        if let Ok(rows) = store.load_active_routes(&self.id, now_ms).await {
+            for row in rows {
+                if self.dynamic.len() >= self.max_entries {
+                    break;
+                }
+                self.dynamic.entry(row.domain).or_insert_with(|| DynamicEntry {
+                    reason: row.reason,
+                    learned_at_unix: (row.valid_from_ms / 1000).max(0) as u64,
+                    expire_at_unix: (row.expire_at_ms / 1000).max(0) as u64,
+                    hits: AtomicU64::new(row.hits.max(1)),
+                });
+            }
+        }
+    }
+
+    pub async fn flush_pending_routes(&self) {
+        if self.kind != DomainSetKind::Dynamic || !self.persist_enabled {
+            return;
+        }
+        let store = self
+            .state_store
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let Some(store) = store else {
+            return;
+        };
+        let drained: Vec<RouteMutation> = {
+            let mut g = self.pending_routes.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_empty() {
+                return;
+            }
+            g.drain()
+                .map(|(domain, m)| RouteMutation::Upsert {
+                    set_id: self.id.clone(),
+                    domain,
+                    route_state: "active".into(),
+                    reason: m.reason,
+                    now_ms: m.now_ms,
+                    expire_at_ms: m.expire_at_ms,
+                    hits_delta: m.hits_delta,
+                })
+                .collect()
+        };
+        if !drained.is_empty() {
+            let _ = store.apply_route_mutations(&drained).await;
+        }
+    }
+
+    pub async fn route_history(&self, domain: Option<&str>, limit: usize) -> Vec<RouteChainRow> {
+        let store = self
+            .state_store
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let Some(store) = store else {
+            return Vec::new();
+        };
+        self.flush_pending_routes().await;
+        store
+            .query_route_history(Some(&self.id), domain, limit)
+            .await
+            .unwrap_or_default()
     }
 
     pub fn set_cache_invalidator(&self, cb: CacheInvalidator) {
@@ -686,15 +806,34 @@ impl DomainSetResource {
                 self.dynamic.remove(&k);
             }
         }
+        let expire_at_unix = now.saturating_add(self.ttl_secs);
         self.dynamic.insert(
             norm.clone(),
             DynamicEntry {
-                reason,
+                reason: reason.clone(),
                 learned_at_unix: now,
-                expire_at_unix: now.saturating_add(self.ttl_secs),
+                expire_at_unix,
                 hits: AtomicU64::new(1),
             },
         );
+        if self.kind == DomainSetKind::Dynamic && self.persist_enabled {
+            let now_ms = unix_now_ms() as i64;
+            let expire_at_ms = (expire_at_unix as i64).saturating_mul(1000);
+            let mut g = self.pending_routes.lock().unwrap_or_else(|e| e.into_inner());
+            g.entry(norm.clone())
+                .and_modify(|p| {
+                    p.reason = reason.clone();
+                    p.now_ms = now_ms;
+                    p.expire_at_ms = expire_at_ms;
+                    p.hits_delta = p.hits_delta.saturating_add(1);
+                })
+                .or_insert(PendingRouteMutation {
+                    reason,
+                    now_ms,
+                    expire_at_ms,
+                    hits_delta: 1,
+                });
+        }
         if let Ok(g) = self.cache_invalidator.read()
             && let Some(cb) = g.as_ref()
         {
@@ -727,8 +866,12 @@ impl DomainSetResource {
     }
 
     pub fn clear_learned(&self, domain: Option<&str>) -> usize {
-        let removed = match domain.map(normalize_domain).filter(|d| !d.is_empty()) {
+        let norm_dom = domain.map(normalize_domain).filter(|d| !d.is_empty());
+        let removed = match norm_dom.clone() {
             Some(d) => {
+                if let Ok(mut pg) = self.pending_routes.lock() {
+                    pg.remove(&d);
+                }
                 let n = usize::from(self.dynamic.remove(&d).is_some());
                 if n > 0
                     && let Ok(g) = self.cache_invalidator.read()
@@ -739,6 +882,9 @@ impl DomainSetResource {
                 n
             }
             None => {
+                if let Ok(mut pg) = self.pending_routes.lock() {
+                    pg.clear();
+                }
                 let n = self.dynamic.len();
                 self.dynamic.clear();
                 if n > 0
@@ -750,6 +896,23 @@ impl DomainSetResource {
                 n
             }
         };
+        if self.kind == DomainSetKind::Dynamic
+            && self.persist_enabled
+            && let Some(store) = self.state_store.read().ok().and_then(|g| g.clone())
+        {
+            let set_id = self.id.clone();
+            let now_ms = unix_now_ms() as i64;
+            tokio::spawn(async move {
+                let _ = store
+                    .apply_route_mutations(&[RouteMutation::Close {
+                        set_id,
+                        domain: norm_dom,
+                        close_state: "cleared".into(),
+                        now_ms,
+                    }])
+                    .await;
+            });
+        }
         removed
     }
 
@@ -814,7 +977,7 @@ impl DomainSetResource {
                 continue;
             }
             let fmt = detect_format(&sub.url, &sub.format);
-            let allow_bin = fmt == "geosite";
+            let allow_bin = matches!(fmt.as_str(), "geosite" | "mrs");
             let (prev_etag, prev_lm) = {
                 let g = self.sub_state.lock().unwrap_or_else(|e| e.into_inner());
                 g.get(&sub.url)
@@ -942,10 +1105,31 @@ impl DomainSetResource {
     }
 
     pub fn start_background(self: &Arc<Self>) {
-        if !self.cfg.subscriptions.iter().any(|s| s.enabled) || self.cfg.update_interval_secs == 0 {
+        let has_subs =
+            self.cfg.subscriptions.iter().any(|s| s.enabled) && self.cfg.update_interval_secs > 0;
+        let has_dyn_persist = self.kind == DomainSetKind::Dynamic && self.persist_enabled;
+        if !has_subs && !has_dyn_persist {
             return;
         }
         if self.running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if has_dyn_persist {
+            let me = self.clone();
+            tokio::spawn(async move {
+                let tick = Duration::from_secs(5);
+                while me.running.load(Ordering::Acquire) {
+                    tokio::select! {
+                        _ = tokio::time::sleep(tick) => {
+                            me.flush_pending_routes().await;
+                        }
+                        _ = me.stop_notify.notified() => break,
+                    }
+                }
+                me.flush_pending_routes().await;
+            });
+        }
+        if !has_subs {
             return;
         }
         let me = self.clone();
@@ -1121,6 +1305,16 @@ fn extract_ip_bytes(
     let before = nets.len() + asn_entries.len() + mmdbs.len();
     match fmt {
         "geoip" => nets.extend(parse_v2ray_geoip(bytes, selector)?),
+        "mrs" => {
+            let (_, ips) = parse_mihomo_mrs(bytes)?;
+            nets.extend(ips);
+        }
+        "yaml" | "yml" | "clash" => {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| RigelError::Config("Clash YAML IP rule-set is not valid UTF-8".into()))?;
+            let (_, ips) = parse_clash_yaml(text)?;
+            nets.extend(ips);
+        }
         "mmdb" => mmdbs.push(MmdbLookup::from_bytes(
             bytes.to_vec(),
             selector.map(ToOwned::to_owned),
@@ -1132,6 +1326,11 @@ fn extract_ip_bytes(
             nets.extend(ips);
         }
         _ => {
+            if is_mrs_bytes(bytes) {
+                let (_, ips) = parse_mihomo_mrs(bytes)?;
+                nets.extend(ips);
+                return Ok((nets.len() + asn_entries.len() + mmdbs.len()).saturating_sub(before));
+            }
             let text = std::str::from_utf8(bytes)
                 .map_err(|_| RigelError::Config("IP text list is not valid UTF-8".into()))?;
             // Auto-detect `CIDR ASN` vs plain CIDR lines (`china-operator-ip`).
@@ -1239,7 +1438,7 @@ impl IpSetResource {
                 continue;
             }
             let fmt = detect_format(&sub.url, &sub.format);
-            let allow_bin = matches!(fmt.as_str(), "geoip" | "mmdb");
+            let allow_bin = matches!(fmt.as_str(), "geoip" | "mmdb" | "mrs");
             let (prev_etag, prev_lm) = {
                 let g = self.sub_state.lock().unwrap_or_else(|e| e.into_inner());
                 g.get(&sub.url)

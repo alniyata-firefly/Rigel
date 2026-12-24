@@ -199,8 +199,12 @@ function summarizeNode(cfg: NodeConfig, config: RigelConfig): string {
           ? '竞速合并'
           : cfg.strategy === 'weighted'
             ? '加权负载均衡'
-            : '单组转发';
-      return backup && cfg.health?.enabled ? `${st} · 主：${primary} / 备：${backup}` : `${st} · ${primary}`;
+            : cfg.strategy === 'hedged'
+              ? '阶梯对冲'
+              : '单组转发';
+      return backup && (cfg.health?.enabled || cfg.strategy === 'hedged')
+        ? `${st} · 主：${primary} / 备：${backup}`
+        : `${st} · ${primary}`;
     }
     case 'optimize': {
       const name = findName(config.resources.optimizers, cfg.optimizer_id);
@@ -211,9 +215,16 @@ function summarizeNode(cfg: NodeConfig, config: RigelConfig): string {
       if (cfg.ttl_min != null || cfg.ttl_max != null) parts.push('TTL 钳制');
       if (cfg.ecs) parts.push('ECS 处理');
       if (cfg.filter_rdata) parts.push('异常 IP 过滤');
+      if (cfg.flatten_cname) parts.push('CNAME 压平');
       if (cfg.strip_svcb_params?.length) parts.push('移除 SVCB 参数');
-      if (cfg.learn_domain_set_id) {
-        parts.push(`学习至 ${findName(config.resources.domain_sets, cfg.learn_domain_set_id)}`);
+      const learnIds = [
+        ...(cfg.learn_domain_set_id ? [cfg.learn_domain_set_id] : []),
+        ...(cfg.learn_domain_set_ids ?? []),
+      ];
+      if (learnIds.length) {
+        parts.push(
+          `学习至 ${learnIds.map((id) => findName(config.resources.domain_sets, id)).join('、')}`,
+        );
       }
       if (cfg.call_subflow_id) {
         const sf = config.workflows.find((w) => w.id === cfg.call_subflow_id);
@@ -1869,11 +1880,33 @@ export default function FlowPage({
                     }
                     options={[
                       { value: 'single', label: '单组转发' },
+                      { value: 'hedged', label: '阶梯对冲' },
                       { value: 'race_merge', label: '多组竞速合并' },
                       { value: 'weighted', label: '加权负载均衡' },
                     ]}
                   />
                 </div>
+                {selectedNode.config.strategy === 'hedged' && (
+                  <div>
+                    <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>
+                      对冲触发延迟
+                    </div>
+                    <InputNumber
+                      style={{ width: '100%' }}
+                      min={10}
+                      max={10000}
+                      addonAfter="ms"
+                      value={selectedNode.config.hedge_delay_ms ?? 500}
+                      onChange={(v) =>
+                        patchSelectedNode((n) =>
+                          n.config.type === 'query'
+                            ? { ...n, config: { ...n.config, hedge_delay_ms: v ?? 500 } }
+                            : n,
+                        )
+                      }
+                    />
+                  </div>
+                )}
                 <div>
                   <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>主用上游组</div>
                   <Select
@@ -2292,24 +2325,72 @@ export default function FlowPage({
                     options={SVCB_PARAM_OPTIONS.map((s) => ({ value: s, label: s }))}
                   />
                 </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span>CNAME 压平</span>
+                  <Switch
+                    checked={Boolean(selectedNode.config.flatten_cname)}
+                    onChange={(v) =>
+                      patchSelectedNode((n) =>
+                        n.config.type === 'transform'
+                          ? { ...n, config: { ...n.config, flatten_cname: v } }
+                          : n,
+                      )
+                    }
+                  />
+                </div>
                 <div>
                   <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>
                     自动学习至域名集
                   </div>
                   <Select
+                    mode="multiple"
                     allowClear
                     style={{ width: '100%' }}
-                    value={selectedNode.config.learn_domain_set_id ?? undefined}
-                    onChange={(v) =>
+                    value={Array.from(
+                      new Set([
+                        ...(selectedNode.config.learn_domain_set_id
+                          ? [selectedNode.config.learn_domain_set_id]
+                          : []),
+                        ...(selectedNode.config.learn_domain_set_ids ?? []),
+                      ]),
+                    )}
+                    onChange={(vals) =>
                       patchSelectedNode((n) =>
                         n.config.type === 'transform'
-                          ? { ...n, config: { ...n.config, learn_domain_set_id: v ?? null } }
+                          ? {
+                              ...n,
+                              config: {
+                                ...n.config,
+                                learn_domain_set_id: null,
+                                learn_domain_set_ids: vals,
+                              },
+                            }
                           : n,
                       )
                     }
                     options={draft.resources.domain_sets
                       .filter((d) => d.kind === 'dynamic')
                       .map((d) => ({ value: d.id, label: d.name || d.id }))}
+                  />
+                </div>
+                <div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>学习原因标记</div>
+                  <Input
+                    placeholder="cn_non_cn_ip"
+                    value={selectedNode.config.learn_reason ?? ''}
+                    onChange={(e) =>
+                      patchSelectedNode((n) =>
+                        n.config.type === 'transform'
+                          ? {
+                              ...n,
+                              config: {
+                                ...n.config,
+                                learn_reason: e.target.value || null,
+                              },
+                            }
+                          : n,
+                      )
+                    }
                   />
                 </div>
                 <div>

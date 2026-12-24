@@ -58,12 +58,19 @@ pub struct CompiledSwitchCase {
     pub pred: CompiledPredicate,
 }
 
+enum RedirectMatcher {
+    Domain(String, String),
+    Full(String, String),
+    Regex(regex::Regex, String),
+}
+
 pub struct CompiledTransform {
-    redirect: Vec<(String, String)>,
+    redirect: Vec<RedirectMatcher>,
     ecs: Option<CompiledEcs>,
     strip_edns_codes: Vec<u16>,
     max_udp_payload: Option<u16>,
     drop_resp: bool,
+    flatten_cname: bool,
     filter_rdata: Option<CompiledFilterRdata>,
     strip_svcb_params: Vec<SvcParamKey>,
     ttl_min: Option<u32>,
@@ -72,7 +79,7 @@ pub struct CompiledTransform {
     ede_text: Option<String>,
     skip_parent_cache: bool,
     bypass_cache: bool,
-    learn_domain_set_id: Option<String>,
+    learn_domain_set_ids: Vec<String>,
     learn_reason: String,
     add_marks: Vec<u32>,
     route_label: Option<String>,
@@ -146,6 +153,7 @@ pub enum CompiledNodeBody {
         weighted_ring: Vec<String>,
         rr_cursor: AtomicU64,
         strategy: String,
+        hedge_delay: Duration,
         aggregate_window: Duration,
         max_merge_ips: usize,
         health_key: Option<String>,
@@ -206,6 +214,7 @@ fn compile_workflow(wf: &WorkflowConfig) -> Result<CompiledWorkflow> {
                 backup_upstreams,
                 skip_cache_on_failover,
                 strategy,
+                hedge_delay_ms,
                 aggregate_window_ms,
                 max_merge_ips,
                 health,
@@ -233,6 +242,7 @@ fn compile_workflow(wf: &WorkflowConfig) -> Result<CompiledWorkflow> {
                     weighted_ring,
                     rr_cursor: AtomicU64::new(0),
                     strategy: strategy.trim().to_ascii_lowercase(),
+                    hedge_delay: Duration::from_millis((*hedge_delay_ms).clamp(10, 10_000)),
                     aggregate_window: Duration::from_millis((*aggregate_window_ms).min(2000)),
                     max_merge_ips: (*max_merge_ips).clamp(1, 64),
                     health_key: health.enabled.then(|| format!("{}:{}", wf.id, n.id)),
@@ -244,10 +254,12 @@ fn compile_workflow(wf: &WorkflowConfig) -> Result<CompiledWorkflow> {
             },
             NodeConfig::Transform {
                 redirect,
+                redirect_files,
                 ecs,
                 strip_edns_codes,
                 max_udp_payload,
                 drop_resp,
+                flatten_cname,
                 filter_rdata,
                 strip_svcb_params,
                 ttl_min,
@@ -257,20 +269,88 @@ fn compile_workflow(wf: &WorkflowConfig) -> Result<CompiledWorkflow> {
                 skip_parent_cache,
                 bypass_cache,
                 learn_domain_set_id,
+                learn_domain_set_ids,
                 learn_reason,
                 add_marks,
                 route_label,
                 call_subflow_id,
             } => {
-                let mut redir: Vec<(String, String)> = Vec::with_capacity(redirect.len());
-                for (k, v) in redirect {
-                    let from = normalize_domain(k);
-                    let to = normalize_domain(v);
-                    parse_fqdn(&from)?;
+                let mut domain_rules: Vec<(String, String)> = Vec::new();
+                let mut full_rules: Vec<(String, String)> = Vec::new();
+                let mut regex_rules: Vec<(regex::Regex, String)> = Vec::new();
+
+                let mut push_redir = |raw_key: &str, raw_val: &str| -> Result<()> {
+                    let to = normalize_domain(raw_val);
                     parse_fqdn(&to)?;
-                    redir.push((from, to));
+                    let trimmed = raw_key.trim();
+                    if let Some(pat) = trimmed
+                        .strip_prefix("regexp:")
+                        .or_else(|| trimmed.strip_prefix("regex:"))
+                    {
+                        let re = regex::RegexBuilder::new(pat)
+                            .size_limit(256 * 1024)
+                            .build()
+                            .map_err(|e| {
+                                RigelError::Config(format!("invalid redirect regex '{pat}': {e}"))
+                            })?;
+                        regex_rules.push((re, to));
+                    } else if let Some(exact) = trimmed.strip_prefix("full:") {
+                        let from = normalize_domain(exact);
+                        parse_fqdn(&from)?;
+                        full_rules.push((from, to));
+                    } else {
+                        let raw_dom = trimmed
+                            .strip_prefix("domain:")
+                            .or_else(|| trimmed.strip_prefix("suffix:"))
+                            .unwrap_or(trimmed);
+                        let from = normalize_domain(raw_dom);
+                        parse_fqdn(&from)?;
+                        domain_rules.push((from, to));
+                    }
+                    Ok(())
+                };
+
+                for (k, v) in redirect {
+                    push_redir(k, v)?;
                 }
-                redir.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+                for path in redirect_files {
+                    if let Ok(text) = std::fs::read_to_string(path) {
+                        for line in text.lines() {
+                            let clean = line.split('#').next().unwrap_or("").trim();
+                            if clean.is_empty() {
+                                continue;
+                            }
+                            let mut parts = clean.split_whitespace();
+                            if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                                let _ = push_redir(k, v);
+                            }
+                        }
+                    }
+                }
+                domain_rules.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+                let mut redir: Vec<RedirectMatcher> =
+                    Vec::with_capacity(full_rules.len() + domain_rules.len() + regex_rules.len());
+                for (f, t) in full_rules {
+                    redir.push(RedirectMatcher::Full(f, t));
+                }
+                for (f, t) in domain_rules {
+                    redir.push(RedirectMatcher::Domain(f, t));
+                }
+                for (re, t) in regex_rules {
+                    redir.push(RedirectMatcher::Regex(re, t));
+                }
+
+                let mut merged_learn_ids: Vec<String> = Vec::new();
+                for id in learn_domain_set_id
+                    .iter()
+                    .chain(learn_domain_set_ids.iter())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    if !merged_learn_ids.iter().any(|x| x == id) {
+                        merged_learn_ids.push(id.to_string());
+                    }
+                }
 
                 let compiled_ecs = ecs.as_ref().map(compile_ecs).transpose()?;
                 let compiled_fr = if let Some(fr) = filter_rdata {
@@ -312,6 +392,7 @@ fn compile_workflow(wf: &WorkflowConfig) -> Result<CompiledWorkflow> {
                     strip_edns_codes: strip_edns_codes.clone(),
                     max_udp_payload: *max_udp_payload,
                     drop_resp: *drop_resp,
+                    flatten_cname: *flatten_cname,
                     filter_rdata: compiled_fr,
                     strip_svcb_params: svcb_keys,
                     ttl_min: *ttl_min,
@@ -320,7 +401,7 @@ fn compile_workflow(wf: &WorkflowConfig) -> Result<CompiledWorkflow> {
                     ede_text: ede_text.clone(),
                     skip_parent_cache: *skip_parent_cache,
                     bypass_cache: *bypass_cache,
-                    learn_domain_set_id: learn_domain_set_id.clone().filter(|s| !s.trim().is_empty()),
+                    learn_domain_set_ids: merged_learn_ids,
                     learn_reason: learn_reason
                         .clone()
                         .filter(|s| !s.trim().is_empty())
@@ -727,6 +808,7 @@ fn run_from_node<'a>(
                     weighted_ring,
                     rr_cursor,
                     strategy,
+                    hedge_delay,
                     aggregate_window,
                     max_merge_ips,
                     health_key,
@@ -783,8 +865,128 @@ fn run_from_node<'a>(
                         .collect();
 
                     let mut sub = ctx.fork_for_subquery(ctx.request.clone());
+                    let mut served_by_backup = false;
                     let query_fut = async {
-                        if strategy == "race_merge" && groups.len() > 1 {
+                        if strategy == "hedged" && !backup_upstream_ids.is_empty() {
+                            let b_groups: Vec<Arc<UpstreamGroupResource>> = backup_upstream_ids
+                                .iter()
+                                .filter_map(|id| resources.upstreams.get(id).cloned())
+                                .collect();
+                            let Some(primary_group) = groups.first().cloned() else {
+                                return Err(RigelError::Runtime(
+                                    "query node has no primary upstream group".into(),
+                                ));
+                            };
+                            let mut p_sub = ctx.fork_for_subquery(ctx.request.clone());
+                            let mut p_fut = Box::pin(async move {
+                                let r = primary_group.query_ctx(&mut p_sub).await;
+                                (p_sub, r)
+                            });
+                            let primary_early = tokio::select! {
+                                out = &mut p_fut => Some(out),
+                                _ = tokio::time::sleep(*hedge_delay) => None,
+                            };
+                            if let Some((p_done_sub, Ok(()))) = primary_early {
+                                if is_acceptable_query_reply(&p_done_sub) {
+                                    sub = p_done_sub;
+                                    return Ok(());
+                                }
+                                let mut b_sub = ctx.fork_for_subquery(ctx.request.clone());
+                                let b_res = if let Some(bg) = b_groups.first() {
+                                    bg.query_ctx(&mut b_sub).await
+                                } else {
+                                    Err(RigelError::Runtime("backup upstream group missing".into()))
+                                };
+                                return match b_res {
+                                    Ok(()) => {
+                                        served_by_backup = true;
+                                        sub = b_sub;
+                                        Ok(())
+                                    }
+                                    Err(_) => {
+                                        sub = p_done_sub;
+                                        Ok(())
+                                    }
+                                };
+                            }
+                            if let Some((_, Err(pe))) = primary_early {
+                                let mut b_sub = ctx.fork_for_subquery(ctx.request.clone());
+                                let b_res = if let Some(bg) = b_groups.first() {
+                                    bg.query_ctx(&mut b_sub).await
+                                } else {
+                                    Err(pe)
+                                };
+                                return match b_res {
+                                    Ok(()) => {
+                                        served_by_backup = true;
+                                        sub = b_sub;
+                                        Ok(())
+                                    }
+                                    Err(be) => Err(be),
+                                };
+                            }
+
+                            let backup_group = b_groups.first().cloned();
+                            let mut b_sub = ctx.fork_for_subquery(ctx.request.clone());
+                            let mut b_fut = Box::pin(async move {
+                                let r = if let Some(bg) = backup_group {
+                                    bg.query_ctx(&mut b_sub).await
+                                } else {
+                                    Err(RigelError::Runtime("backup upstream group missing".into()))
+                                };
+                                (b_sub, r)
+                            });
+
+                            tokio::select! {
+                                (p_done_sub, p_res) = &mut p_fut => {
+                                    if p_res.is_ok() && is_acceptable_query_reply(&p_done_sub) {
+                                        sub = p_done_sub;
+                                        Ok(())
+                                    } else {
+                                        let (b_done_sub, b_res) = b_fut.await;
+                                        match b_res {
+                                            Ok(()) => {
+                                                served_by_backup = true;
+                                                sub = b_done_sub;
+                                                Ok(())
+                                            }
+                                            Err(be) => {
+                                                if p_res.is_ok() {
+                                                    sub = p_done_sub;
+                                                    Ok(())
+                                                } else {
+                                                    p_res.or(Err(be))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                (b_done_sub, b_res) = &mut b_fut => {
+                                    if b_res.is_ok() && is_acceptable_query_reply(&b_done_sub) {
+                                        served_by_backup = true;
+                                        sub = b_done_sub;
+                                        Ok(())
+                                    } else {
+                                        let (p_done_sub, p_res) = p_fut.await;
+                                        match p_res {
+                                            Ok(()) => {
+                                                sub = p_done_sub;
+                                                Ok(())
+                                            }
+                                            Err(pe) => {
+                                                if b_res.is_ok() {
+                                                    served_by_backup = true;
+                                                    sub = b_done_sub;
+                                                    Ok(())
+                                                } else {
+                                                    b_res.or(Err(pe))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if strategy == "race_merge" && groups.len() > 1 {
                             race_merge_groups(&groups, &mut sub, *aggregate_window, *max_merge_ips)
                                 .await
                         } else if strategy == "weighted" && !weighted_ring.is_empty() {
@@ -816,6 +1018,10 @@ fn run_from_node<'a>(
                     } else {
                         query_fut.await
                     };
+
+                    if served_by_backup && *skip_cache_on_failover {
+                        ctx.skip_parent_cache = true;
+                    }
 
                     match res {
                         Ok(()) if is_acceptable_query_reply(&sub) => {
@@ -970,13 +1176,17 @@ fn apply_transform_pre(
         && orig_q.query_class() == DNSClass::IN
     {
         let norm = ctx.qname_normalized().to_string();
-        if let Some(target_domain) = tr.redirect.iter().find_map(|(from, to)| {
-            if norm == *from {
-                Some(to.clone())
-            } else {
-                norm.strip_suffix(&format!(".{from}"))
-                    .map(|prefix| format!("{prefix}.{to}"))
+        if let Some(target_domain) = tr.redirect.iter().find_map(|rule| match rule {
+            RedirectMatcher::Full(from, to) => (norm == *from).then(|| to.clone()),
+            RedirectMatcher::Domain(from, to) => {
+                if norm == *from {
+                    Some(to.clone())
+                } else {
+                    norm.strip_suffix(&format!(".{from}"))
+                        .map(|prefix| format!("{prefix}.{to}"))
+                }
             }
+            RedirectMatcher::Regex(re, to) => re.is_match(&norm).then(|| to.clone()),
         }) {
             if target_domain.len() <= 253
                 && let Ok(target_name) = parse_fqdn(&target_domain)
@@ -1048,17 +1258,29 @@ fn apply_transform_post(
     resources: &ResourceHub,
     ctx: &mut QueryContext,
 ) {
-    if let Some(ref ds_id) = tr.learn_domain_set_id
-        && let Some(ds) = resources.domain_sets.get(ds_id)
-    {
+    if !tr.learn_domain_set_ids.is_empty() {
         let dom = ctx.qname_normalized().to_string();
         if !dom.is_empty() {
-            ds.learn(&dom, tr.learn_reason.clone());
+            for ds_id in &tr.learn_domain_set_ids {
+                if let Some(ds) = resources.domain_sets.get(ds_id) {
+                    ds.learn(&dom, tr.learn_reason.clone());
+                }
+            }
         }
     }
 
     if tr.drop_resp {
         ctx.clear_response();
+    }
+
+    if tr.flatten_cname
+        && let Some(orig_q) = ctx.first_query().cloned()
+        && let Some(resp) = ctx.ensure_decoded_response()
+        && !has_rrsig(resp)
+        && resp.response_code() == ResponseCode::NoError
+    {
+        flatten_response_cnames(resp, orig_q.name());
+        ctx.wire_response = None;
     }
 
     if let Some(fr) = &tr.filter_rdata {
@@ -1240,5 +1462,120 @@ fn apply_respond(kind: &CompiledRespond, resources: &ResourceHub, ctx: &mut Quer
             }
             ctx.set_response(resp);
         }
+    }
+}
+
+/// Remove intermediate CNAME records from a positive NOERROR response and rewrite terminal
+/// answer records to the original query name. Pure-CNAME responses with no terminal records
+/// are left untouched so resolvers never receive a synthetic empty answer.
+fn flatten_response_cnames(resp: &mut rigel_proto::Message, orig_qname: &rigel_proto::Name) {
+    let orig_norm = normalize_domain(&orig_qname.to_ascii());
+    if orig_norm.is_empty() {
+        return;
+    }
+
+    let mut cname_map: HashMap<String, String> = HashMap::new();
+    for rec in resp.answers() {
+        if let RData::CNAME(cn) = rec.data() {
+            let owner = normalize_domain(&rec.name().to_ascii());
+            let target = normalize_domain(&cn.0.to_ascii());
+            if !owner.is_empty() && !target.is_empty() {
+                cname_map.insert(owner, target);
+            }
+        }
+    }
+    if cname_map.is_empty() {
+        return;
+    }
+
+    // Walk CNAME chain with cycle guard (max 16 hops) to find terminal canonical owner.
+    let mut current = orig_norm.clone();
+    let mut visited = HashSet::new();
+    visited.insert(current.clone());
+    for _ in 0..16 {
+        let Some(next) = cname_map.get(&current) else {
+            break;
+        };
+        if !visited.insert(next.clone()) {
+            return;
+        }
+        current = next.clone();
+    }
+    if current == orig_norm {
+        return;
+    }
+
+    let terminal_records: Vec<Record> = resp
+        .answers()
+        .iter()
+        .filter(|r| {
+            r.record_type() != RecordType::CNAME
+                && normalize_domain(&r.name().to_ascii()) == current
+        })
+        .cloned()
+        .map(|mut rec| {
+            rec.set_name(orig_qname.clone());
+            rec
+        })
+        .collect();
+
+    if terminal_records.is_empty() {
+        return;
+    }
+
+    let non_chain_extras: Vec<Record> = resp
+        .answers()
+        .iter()
+        .filter(|r| {
+            let owner = normalize_domain(&r.name().to_ascii());
+            r.record_type() != RecordType::CNAME && owner != current && !visited.contains(&owner)
+        })
+        .cloned()
+        .collect();
+
+    resp.take_answers();
+    for rec in terminal_records {
+        resp.add_answer(rec);
+    }
+    for rec in non_chain_extras {
+        resp.add_answer(rec);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rigel_proto::{CNAME, Message, Name, Query};
+
+    #[test]
+    fn flatten_cname_rewrites_terminal_a_and_preserves_pure_cname() {
+        let orig = Name::from_ascii("www.example.com.").unwrap();
+        let mid = Name::from_ascii("cdn.edge.example.net.").unwrap();
+        let end = Name::from_ascii("node1.edge.example.net.").unwrap();
+
+        let mut msg = Message::new();
+        msg.add_query(Query::query(orig.clone(), RecordType::A));
+        msg.set_response_code(ResponseCode::NoError);
+        msg.add_answer(Record::from_rdata(orig.clone(), 60, RData::CNAME(CNAME(mid.clone()))));
+        msg.add_answer(Record::from_rdata(mid.clone(), 60, RData::CNAME(CNAME(end.clone()))));
+        msg.add_answer(Record::from_rdata(
+            end.clone(),
+            60,
+            RData::A(A(std::net::Ipv4Addr::new(198, 51, 100, 42))),
+        ));
+
+        flatten_response_cnames(&mut msg, &orig);
+        assert_eq!(msg.answers().len(), 1);
+        assert_eq!(msg.answers()[0].name(), &orig);
+        assert_eq!(msg.answers()[0].record_type(), RecordType::A);
+
+        // Pure CNAME with no terminal A record must NOT be stripped.
+        let mut pure = Message::new();
+        pure.add_query(Query::query(orig.clone(), RecordType::A));
+        pure.set_response_code(ResponseCode::NoError);
+        pure.add_answer(Record::from_rdata(orig.clone(), 60, RData::CNAME(CNAME(mid))));
+        flatten_response_cnames(&mut pure, &orig);
+        assert_eq!(pure.answers().len(), 1);
+        assert_eq!(pure.answers()[0].record_type(), RecordType::CNAME);
     }
 }

@@ -1,5 +1,5 @@
 {
-  "version": "0.1.0",
+  "version": "0.2.0",
   "log": {
     "level": "info"
   },
@@ -106,7 +106,8 @@
         "name": "自动学习海外域名",
         "kind": "dynamic",
         "ttl_secs": 3600,
-        "max_entries": 4096
+        "max_entries": 4096,
+        "persist_enabled": true
       }
     ],
     "ip_sets": [
@@ -119,6 +120,40 @@
           "192.168.0.0/16",
           "fc00::/7",
           "fe80::/10"
+        ]
+      },
+      {
+        "id": "ip_cn",
+        "name": "国内常用网段示例",
+        "cidrs": [
+          "1.0.1.0/24",
+          "14.0.0.0/8",
+          "36.0.0.0/8",
+          "39.128.0.0/10",
+          "58.14.0.0/15",
+          "110.240.0.0/12",
+          "111.0.0.0/10",
+          "114.80.0.0/12",
+          "116.0.0.0/8",
+          "117.0.0.0/8",
+          "118.0.0.0/8",
+          "119.0.0.0/8",
+          "120.0.0.0/8",
+          "121.0.0.0/8",
+          "122.0.0.0/8",
+          "123.0.0.0/8",
+          "124.0.0.0/8",
+          "125.0.0.0/8",
+          "180.76.0.0/16",
+          "182.0.0.0/8",
+          "183.0.0.0/8",
+          "220.160.0.0/11",
+          "221.0.0.0/8",
+          "222.0.0.0/8",
+          "223.0.0.0/8",
+          "2408::/20",
+          "2409:8000::/20",
+          "240e::/20"
         ]
       }
     ],
@@ -284,6 +319,16 @@
                 }
               },
               {
+                "id": "learned_global",
+                "label": "已学习海外",
+                "condition": {
+                  "logic": "rule",
+                  "field": "qname",
+                  "op": "in_dataset",
+                  "value": "ds_learned_global"
+                }
+              },
+              {
                 "id": "china",
                 "label": "国内域名",
                 "condition": {
@@ -339,9 +384,41 @@
           }
         },
         {
+          "id": "cn_resp_check",
+          "label": "国内应答校验",
+          "position": { "x": 1310, "y": 290 },
+          "config": {
+            "type": "switch",
+            "cases": [
+              {
+                "id": "non_cn_ip",
+                "label": "非国内 IP",
+                "condition": {
+                  "logic": "rule",
+                  "field": "resp_ip",
+                  "op": "not_in_dataset",
+                  "value": "ip_cn"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "learn_global",
+          "label": "学习并改走海外",
+          "position": { "x": 1310, "y": 430 },
+          "config": {
+            "type": "transform",
+            "learn_domain_set_ids": ["ds_learned_global"],
+            "learn_reason": "cn_non_cn_ip",
+            "drop_resp": true,
+            "skip_parent_cache": true
+          }
+        },
+        {
           "id": "opt_cn_node",
           "label": "国内结果优选",
-          "position": { "x": 1340, "y": 290 },
+          "position": { "x": 1560, "y": 290 },
           "config": {
             "type": "optimize",
             "optimizer_id": "opt_cn"
@@ -350,7 +427,7 @@
         {
           "id": "cache_global_node",
           "label": "海外缓存",
-          "position": { "x": 820, "y": 430 },
+          "position": { "x": 820, "y": 540 },
           "config": {
             "type": "cache",
             "cache_id": "cache_global"
@@ -359,11 +436,13 @@
         {
           "id": "query_global",
           "label": "海外加密查询",
-          "position": { "x": 1080, "y": 450 },
+          "position": { "x": 1080, "y": 560 },
           "config": {
             "type": "query",
             "strategy": "single",
             "upstreams": [{ "upstream_id": "up_global", "weight": 1 }],
+            "backup_upstreams": [{ "upstream_id": "up_cn", "weight": 1 }],
+            "skip_cache_on_failover": true,
             "route_label": "global",
             "health": {
               "enabled": true,
@@ -377,7 +456,7 @@
         {
           "id": "transform_clean",
           "label": "响应整理",
-          "position": { "x": 1590, "y": 370 },
+          "position": { "x": 1820, "y": 370 },
           "config": {
             "type": "transform",
             "ttl_min": 30,
@@ -388,7 +467,7 @@
         {
           "id": "resp_pass",
           "label": "正常返回",
-          "position": { "x": 1830, "y": 370 },
+          "position": { "x": 2060, "y": 370 },
           "config": {
             "type": "respond",
             "mode": "passthrough"
@@ -410,17 +489,20 @@
         { "id": "e3", "from_node": "rrl_guard", "from_port": "exceeded", "to_node": "resp_drop" },
         { "id": "e5", "from_node": "route_switch", "from_port": "adblock", "to_node": "resp_adblock" },
         { "id": "e6", "from_node": "route_switch", "from_port": "local", "to_node": "resp_local" },
+        { "id": "e6b", "from_node": "route_switch", "from_port": "learned_global", "to_node": "cache_global_node" },
         { "id": "e7", "from_node": "route_switch", "from_port": "china", "to_node": "cache_cn_node" },
         { "id": "e8", "from_node": "route_switch", "from_port": "default", "to_node": "cache_global_node" },
         { "id": "e9", "from_node": "cache_cn_node", "from_port": "hit", "to_node": "resp_pass" },
         { "id": "e10", "from_node": "cache_cn_node", "from_port": "miss", "to_node": "query_cn" },
-        { "id": "e11", "from_node": "query_cn", "from_port": "ok", "to_node": "opt_cn_node" },
+        { "id": "e11", "from_node": "query_cn", "from_port": "ok", "to_node": "cn_resp_check" },
+        { "id": "e11b", "from_node": "cn_resp_check", "from_port": "non_cn_ip", "to_node": "learn_global" },
+        { "id": "e11c", "from_node": "learn_global", "from_port": "out", "to_node": "cache_global_node" },
+        { "id": "e11d", "from_node": "cn_resp_check", "from_port": "default", "to_node": "opt_cn_node" },
         { "id": "e12", "from_node": "query_cn", "from_port": "error", "to_node": "resp_pass" },
         { "id": "e13", "from_node": "opt_cn_node", "from_port": "out", "to_node": "transform_clean" },
         { "id": "e14", "from_node": "cache_global_node", "from_port": "hit", "to_node": "resp_pass" },
         { "id": "e15", "from_node": "cache_global_node", "from_port": "miss", "to_node": "query_global" },
         { "id": "e16", "from_node": "query_global", "from_port": "ok", "to_node": "transform_clean" },
-        { "id": "e17", "from_node": "query_global", "from_port": "degraded", "to_node": "query_cn" },
         { "id": "e18", "from_node": "transform_clean", "from_port": "out", "to_node": "resp_pass" }
       ]
     }

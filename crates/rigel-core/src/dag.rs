@@ -161,6 +161,8 @@ pub fn validate_config_graph(cfg: &RigelConfig) -> Result<ValidationReport> {
                 NodeConfig::Query {
                     upstreams,
                     backup_upstreams,
+                    strategy,
+                    hedge_delay_ms,
                     ..
                 } => {
                     if upstreams.is_empty() {
@@ -168,6 +170,20 @@ pub fn validate_config_graph(cfg: &RigelConfig) -> Result<ValidationReport> {
                             "workflow '{}' query node '{}' requires at least one upstream group",
                             wf.id, node.id
                         )));
+                    }
+                    if strategy.eq_ignore_ascii_case("hedged") {
+                        if backup_upstreams.is_empty() {
+                            return Err(RigelError::Config(format!(
+                                "workflow '{}' query node '{}' with strategy 'hedged' requires at least one backup_upstreams entry",
+                                wf.id, node.id
+                            )));
+                        }
+                        if *hedge_delay_ms < 10 || *hedge_delay_ms > 10_000 {
+                            return Err(RigelError::Config(format!(
+                                "workflow '{}' query node '{}' hedge_delay_ms {} out of range (10..=10000)",
+                                wf.id, node.id, hedge_delay_ms
+                            )));
+                        }
                     }
                     for u in upstreams.iter().chain(backup_upstreams.iter()) {
                         if !upstream_ids.contains(u.upstream_id.as_str()) {
@@ -189,6 +205,7 @@ pub fn validate_config_graph(cfg: &RigelConfig) -> Result<ValidationReport> {
                 NodeConfig::Transform {
                     filter_rdata,
                     learn_domain_set_id,
+                    learn_domain_set_ids,
                     call_subflow_id,
                     ..
                 } => {
@@ -202,13 +219,18 @@ pub fn validate_config_graph(cfg: &RigelConfig) -> Result<ValidationReport> {
                             }
                         }
                     }
-                    if let Some(did) = learn_domain_set_id.as_deref().filter(|s| !s.is_empty())
-                        && !domain_set_ids.contains(did)
+                    for did in learn_domain_set_id
+                        .iter()
+                        .chain(learn_domain_set_ids.iter())
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
                     {
-                        return Err(RigelError::Config(format!(
-                            "workflow '{}' transform '{}' references missing domain_set '{did}'",
-                            wf.id, node.id
-                        )));
+                        if !domain_set_ids.contains(did) {
+                            return Err(RigelError::Config(format!(
+                                "workflow '{}' transform '{}' references missing domain_set '{did}'",
+                                wf.id, node.id
+                            )));
+                        }
                     }
                     if let Some(sf) = call_subflow_id.as_deref().filter(|s| !s.is_empty()) {
                         if !workflow_ids.contains(sf) {
@@ -595,10 +617,12 @@ mod tests {
                     position: Default::default(),
                     config: NodeConfig::Transform {
                         redirect: Default::default(),
+                        redirect_files: vec![],
                         ecs: None,
                         strip_edns_codes: vec![],
                         max_udp_payload: None,
                         drop_resp: false,
+                        flatten_cname: false,
                         filter_rdata: None,
                         strip_svcb_params: vec![],
                         ttl_min: None,
@@ -608,6 +632,7 @@ mod tests {
                         skip_parent_cache: false,
                         bypass_cache: false,
                         learn_domain_set_id: None,
+                        learn_domain_set_ids: vec![],
                         learn_reason: None,
                         add_marks: vec![],
                         route_label: None,

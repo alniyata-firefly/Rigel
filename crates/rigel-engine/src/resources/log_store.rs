@@ -17,34 +17,16 @@ use rigel_core::{
     LogStoreConfig, QueryContext, ReloadStash, RemoteLogTargetConfig, ServerStats, TimeSeriesPoint,
     TraceHop,
 };
+pub use rigel_core::QueryRecord;
 use rigel_proto::{canonicalize_ip, extract_answer_ips, get_ede_codes};
-use serde::{Deserialize, Serialize};
+use rigel_storage::{
+    CompactLogRow, HourlyStatDelta, LogQueryFilter, QueryLogBackend, RemoteLogReaderSpec,
+    SqliteMonthlyLogStore, SqliteStateStore, StateStore, VictoriaLogsClient, resolve_storage_dir,
+};
+use serde::Serialize;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QueryRecord {
-    pub id: u64,
-    pub timestamp: String,
-    pub client_ip: String,
-    #[serde(default)]
-    pub device_name: Option<String>,
-    pub protocol: String,
-    pub listener_id: String,
-    pub domain: String,
-    pub qtype: String,
-    pub rcode: String,
-    pub answers: Vec<String>,
-    pub upstream: Option<String>,
-    pub route: Option<String>,
-    pub cache_hit: bool,
-    pub blocked: bool,
-    pub latency_ms: f64,
-    pub ede_codes: Vec<u16>,
-    #[serde(default)]
-    pub trace: Vec<TraceHop>,
-}
 
 #[derive(Debug, Default)]
 pub struct RecordQueryFilter {
@@ -112,10 +94,16 @@ impl ClientMatcher {
 pub struct LogStoreResource {
     pub id: String,
     pub storage: String,
+    pub local_mode: String,
     pub ring_size: usize,
     pub sqlite_path: Option<String>,
     pub retention_days: u32,
     pub restore_stats_on_start: bool,
+    pub trace_persist_mode: String,
+    pub slow_query_ms: f64,
+    state_store: Option<Arc<SqliteStateStore>>,
+    monthly_logs: Option<Arc<SqliteMonthlyLogStore>>,
+    remote_reader: Option<Arc<VictoriaLogsClient>>,
     remote_targets: Vec<RemoteLogTargetConfig>,
     remote_url: Option<String>,
     remote_token: Option<String>,
@@ -148,24 +136,80 @@ impl LogStoreResource {
             }
         }
         let (sse_tx, _) = broadcast::channel(512);
+        let local_mode = cfg.local_mode.trim().to_ascii_lowercase();
         let effective_sqlite = cfg
             .sqlite_path
             .clone()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
-                if cfg.storage.eq_ignore_ascii_case("memory") {
+                if cfg.storage.eq_ignore_ascii_case("memory") || local_mode == "memory_only" {
                     None
                 } else {
                     Some("data/queries.db".into())
                 }
             });
+
+        let (state_store, monthly_logs) = if let Some(ref p) = effective_sqlite {
+            let (dir, legacy_file) = resolve_storage_dir(p);
+            let st = match SqliteStateStore::open(&dir) {
+                Ok(s) => Some(Arc::new(s)),
+                Err(e) => {
+                    warn!(log_store = %cfg.id, error = %e, "failed to open state.db");
+                    None
+                }
+            };
+            let ml = if local_mode == "memory_only" {
+                None
+            } else {
+                match SqliteMonthlyLogStore::open(&dir, legacy_file) {
+                    Ok(s) => Some(Arc::new(s)),
+                    Err(e) => {
+                        warn!(log_store = %cfg.id, error = %e, "failed to open monthly logs db");
+                        None
+                    }
+                }
+            };
+            (st, ml)
+        } else {
+            (None, None)
+        };
+
+        let remote_reader = cfg
+            .remote_reader
+            .as_ref()
+            .filter(|r| !r.endpoint.trim().is_empty())
+            .map(|r| {
+                Arc::new(VictoriaLogsClient::new(
+                    RemoteLogReaderSpec {
+                        kind: r.kind.clone(),
+                        endpoint: r.endpoint.clone(),
+                        token: r.token.clone(),
+                        headers: r.headers.clone(),
+                        site: r.site.clone(),
+                        node_id: r.node_id.clone(),
+                    },
+                    None,
+                    4 * 1024 * 1024,
+                ))
+            });
+
         Self {
             id: cfg.id.clone(),
             storage: cfg.storage.trim().to_ascii_lowercase(),
+            local_mode: if local_mode.is_empty() {
+                "monthly_sqlite".into()
+            } else {
+                local_mode
+            },
             ring_size,
             sqlite_path: effective_sqlite,
             retention_days: cfg.retention_days.clamp(1, 3650),
             restore_stats_on_start: cfg.restore_stats_on_start,
+            trace_persist_mode: cfg.trace_persist_mode.trim().to_ascii_lowercase(),
+            slow_query_ms: cfg.slow_query_ms.max(0.0),
+            state_store,
+            monthly_logs,
+            remote_reader,
             remote_targets: cfg.remote_targets.clone(),
             remote_url: cfg.remote_url.clone(),
             remote_token: cfg.remote_token.clone(),
@@ -183,6 +227,12 @@ impl LogStoreResource {
             export_errors: Arc::new(AtomicU64::new(0)),
             running: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn state_store(&self) -> Option<Arc<dyn StateStore>> {
+        self.state_store
+            .as_ref()
+            .map(|s| s.clone() as Arc<dyn StateStore>)
     }
 
     pub fn record(&self, ctx: &QueryContext) {
@@ -257,30 +307,110 @@ impl LogStoreResource {
         self.sse_tx.subscribe()
     }
 
-    /// Query daily aggregated time-series buckets from SQLite WAL for 7d / 30d overview charts.
+    /// Query daily aggregated time-series buckets from `state.db` `stats_hourly` (<1ms even on
+    /// multi-million-row log stores), falling back to legacy single-file SQLite when empty.
     pub async fn query_daily_timeseries(&self, days: u32) -> Vec<TimeSeriesPoint> {
         let count = days.clamp(1, 90) as usize;
+        let mut base = build_empty_daily_series(count);
+        if let Some(ref st) = self.state_store {
+            let now_ms = Utc::now().timestamp_millis();
+            let since_ms = (Utc::now() - chrono::Duration::days(count as i64)).timestamp_millis();
+            if let Ok(rows) = st.query_hourly_series(since_ms, now_ms).await
+                && !rows.is_empty()
+            {
+                let mut by_day: HashMap<u64, (u64, u64, u64, u64, f64)> = HashMap::new();
+                for r in rows {
+                    let day_secs = ((r.bucket_hour_ms / 1000).max(0) as u64 / 86400) * 86400;
+                    let ent = by_day.entry(day_secs).or_insert((0, 0, 0, 0, 0.0));
+                    ent.0 += r.total;
+                    ent.1 += r.cache_hits;
+                    ent.2 += r.blocked;
+                    ent.3 += r.errors;
+                    ent.4 += r.latency_sum_ms;
+                }
+                for pt in &mut base {
+                    if let Some(&(tot, hits, blk, errs, lat_sum)) = by_day.get(&pt.bucket_unix) {
+                        pt.total = tot;
+                        pt.cache_hits = hits;
+                        pt.blocked = blk;
+                        pt.errors = errs;
+                        pt.avg_latency_ms = if tot > 0 {
+                            ((lat_sum / tot as f64) * 100.0).round() / 100.0
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                return base;
+            }
+        }
         let Some(path) = self.sqlite_path.clone().filter(|s| !s.trim().is_empty()) else {
-            return build_empty_daily_series(count);
+            return base;
         };
         tokio::task::spawn_blocking(move || query_sqlite_daily_timeseries(&path, count))
             .await
-            .unwrap_or_else(|_| build_empty_daily_series(count))
+            .unwrap_or(base)
     }
 
     pub async fn query_records(&self, filter: RecordQueryFilter) -> RecordQueryPage {
-        if filter.source.eq_ignore_ascii_case("sqlite")
-            && let Some(path) = self.sqlite_path.clone().filter(|s| !s.trim().is_empty())
+        if (filter.source.eq_ignore_ascii_case("remote")
+            || filter.source.eq_ignore_ascii_case("victorialogs"))
+            && let Some(ref reader) = self.remote_reader
         {
-            let res = tokio::task::spawn_blocking(move || query_sqlite_page(&path, &filter))
-                .await
-                .unwrap_or_else(|_| RecordQueryPage {
-                    source: "sqlite".into(),
-                    items: Vec::new(),
-                    next_cursor_id: None,
-                    total_hint: None,
-                });
-            return res;
+            let qf = LogQueryFilter {
+                limit: filter.limit,
+                cursor_ts_ms: None,
+                cursor_id: filter.cursor_id,
+                since: filter.since.clone(),
+                until: filter.until.clone(),
+                domain: filter.domain.clone(),
+                client: filter.client.clone(),
+                qtype: filter.qtype.clone(),
+                rcode: filter.rcode.clone(),
+                only_blocked: filter.only_blocked,
+            };
+            if let Ok(page) = reader.query_page(&qf).await {
+                return RecordQueryPage {
+                    source: page.source,
+                    items: page.items,
+                    next_cursor_id: page.next_cursor_id,
+                    total_hint: page.total_hint,
+                };
+            }
+        }
+
+        if filter.source.eq_ignore_ascii_case("sqlite") {
+            if let Some(ref monthly) = self.monthly_logs {
+                let qf = LogQueryFilter {
+                    limit: filter.limit,
+                    cursor_ts_ms: None,
+                    cursor_id: filter.cursor_id,
+                    since: filter.since.clone(),
+                    until: filter.until.clone(),
+                    domain: filter.domain.clone(),
+                    client: filter.client.clone(),
+                    qtype: filter.qtype.clone(),
+                    rcode: filter.rcode.clone(),
+                    only_blocked: filter.only_blocked,
+                };
+                if let Ok(page) = monthly.query_page(&qf).await {
+                    return RecordQueryPage {
+                        source: page.source,
+                        items: page.items,
+                        next_cursor_id: page.next_cursor_id,
+                        total_hint: page.total_hint,
+                    };
+                }
+            } else if let Some(path) = self.sqlite_path.clone().filter(|s| !s.trim().is_empty()) {
+                return tokio::task::spawn_blocking(move || query_sqlite_page(&path, &filter))
+                    .await
+                    .unwrap_or_else(|_| RecordQueryPage {
+                        source: "sqlite".into(),
+                        items: Vec::new(),
+                        next_cursor_id: None,
+                        total_hint: None,
+                    });
+            }
         }
 
         let dom = filter.domain.as_deref().map(|s| s.trim().to_ascii_lowercase());
@@ -334,8 +464,74 @@ impl LogStoreResource {
         let mut txs = Vec::new();
         let mut handles = Vec::new();
 
-        // 1. Always start local SQLite WAL writer whenever sqlite_path is present.
-        if let Some(path) = self.sqlite_path.clone().filter(|s| !s.trim().is_empty()) {
+        // 1. Start local SQLite state.db rollup + monthly log shard writer.
+        if self.state_store.is_some() || self.monthly_logs.is_some() {
+            if self.restore_stats_on_start {
+                let mut restored = false;
+                if let Some(ref st) = self.state_store {
+                    let now_ms = Utc::now().timestamp_millis();
+                    let since_ms = (Utc::now() - chrono::Duration::hours(24)).timestamp_millis();
+                    if let Ok(rows) = st.query_hourly_series(since_ms, now_ms).await
+                        && !rows.is_empty()
+                    {
+                        let mut tot = 0u64;
+                        let mut hits = 0u64;
+                        let mut blk = 0u64;
+                        let mut errs = 0u64;
+                        let mut lat_sum = 0.0f64;
+                        for r in &rows {
+                            tot += r.total;
+                            hits += r.cache_hits;
+                            blk += r.blocked;
+                            errs += r.errors;
+                            lat_sum += r.latency_sum_ms;
+                        }
+                        if tot > 0 {
+                            stats.restore_summary(
+                                tot,
+                                hits,
+                                blk,
+                                errs,
+                                lat_sum / tot as f64,
+                                HashMap::new(),
+                                HashMap::new(),
+                                HashMap::new(),
+                                Vec::new(),
+                                Vec::new(),
+                            );
+                            let pts: Vec<TimeSeriesPoint> = rows
+                                .iter()
+                                .map(|r| TimeSeriesPoint {
+                                    bucket_unix: (r.bucket_hour_ms / 1000).max(0) as u64,
+                                    total: r.total,
+                                    cache_hits: r.cache_hits,
+                                    blocked: r.blocked,
+                                    errors: r.errors,
+                                    avg_latency_ms: if r.total > 0 {
+                                        ((r.latency_sum_ms / r.total as f64) * 100.0).round()
+                                            / 100.0
+                                    } else {
+                                        0.0
+                                    },
+                                })
+                                .collect();
+                            stats.restore_timeseries_hourly(pts);
+                            restored = true;
+                        }
+                    }
+                }
+                if !restored
+                    && let Some(path) = self.sqlite_path.clone().filter(|s| !s.trim().is_empty())
+                {
+                    let st = stats.clone();
+                    let _ =
+                        tokio::task::spawn_blocking(move || restore_sqlite_stats(&path, &st)).await;
+                }
+            }
+            let (tx, rx) = mpsc::channel(4096);
+            txs.push(tx);
+            handles.push(self.spawn_storage_worker(rx));
+        } else if let Some(path) = self.sqlite_path.clone().filter(|s| !s.trim().is_empty()) {
             if self.restore_stats_on_start {
                 let p = path.clone();
                 let st = stats.clone();
@@ -386,6 +582,12 @@ impl LogStoreResource {
         for h in handles {
             let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
         }
+        if let Some(ref st) = self.state_store {
+            st.checkpoint().await;
+        }
+        if let Some(ref ml) = self.monthly_logs {
+            ml.shutdown().await;
+        }
     }
 
     pub fn export_stash(&self) -> serde_json::Value {
@@ -405,14 +607,110 @@ impl LogStoreResource {
         serde_json::json!({
             "id": self.id,
             "storage": self.storage,
+            "local_mode": self.local_mode,
+            "trace_persist_mode": self.trace_persist_mode,
             "sqlite_path": self.sqlite_path,
+            "state_db_path": self.state_store.as_ref().map(|s| s.db_path().display().to_string()),
             "ring_len": ring_len,
             "ring_size": self.ring_size,
             "sqlite_enabled": self.sqlite_path.as_deref().is_some_and(|s| !s.is_empty()),
+            "remote_reader_enabled": self.remote_reader.is_some(),
             "remote_targets_active": self.remote_targets.iter().filter(|t| t.enabled).count(),
             "exported_total": self.exported_total.load(Ordering::Relaxed),
             "dropped_total": self.dropped_total.load(Ordering::Relaxed),
             "export_errors": self.export_errors.load(Ordering::Relaxed),
+        })
+    }
+
+    fn spawn_storage_worker(&self, mut rx: mpsc::Receiver<Arc<QueryRecord>>) -> JoinHandle<()> {
+        let state_store = self.state_store.clone();
+        let monthly_logs = self.monthly_logs.clone();
+        let exported = self.exported_total.clone();
+        let errors = self.export_errors.clone();
+        let retention_days = self.retention_days;
+        let trace_mode = self.trace_persist_mode.clone();
+        let slow_ms = self.slow_query_ms;
+
+        tokio::spawn(async move {
+            let mut since_retention = 0u64;
+            while let Some(first) = rx.recv().await {
+                let mut batch = vec![first];
+                while batch.len() < 200 {
+                    match rx.try_recv() {
+                        Ok(item) => batch.push(item),
+                        Err(_) => break,
+                    }
+                }
+
+                let mut compact_rows = Vec::with_capacity(batch.len());
+                let mut hourly: HashMap<i64, HourlyStatDelta> = HashMap::new();
+                for rec in &batch {
+                    let persist_trace = match trace_mode.as_str() {
+                        "all" => true,
+                        "none" => false,
+                        _ => {
+                            rec.blocked
+                                || rec.rcode == "SERVFAIL"
+                                || rec.rcode == "REFUSED"
+                                || rec.latency_ms >= slow_ms
+                        }
+                    };
+                    let row = CompactLogRow::from_query_record(rec, persist_trace);
+                    let hour_ms = (row.ts_ms / 3_600_000) * 3_600_000;
+                    let ent = hourly.entry(hour_ms).or_insert(HourlyStatDelta {
+                        bucket_hour_ms: hour_ms,
+                        total: 0,
+                        cache_hits: 0,
+                        blocked: 0,
+                        errors: 0,
+                        latency_sum_ms: 0.0,
+                    });
+                    ent.total += 1;
+                    if rec.cache_hit {
+                        ent.cache_hits += 1;
+                    }
+                    if rec.blocked {
+                        ent.blocked += 1;
+                    }
+                    if rec.rcode == "SERVFAIL" {
+                        ent.errors += 1;
+                    }
+                    ent.latency_sum_ms += rec.latency_ms;
+                    compact_rows.push(row);
+                }
+
+                if let Some(ref ml) = monthly_logs {
+                    match ml.append_batch(&compact_rows).await {
+                        Ok(n) => {
+                            exported.fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                        Err(_) => {
+                            errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+
+                if let Some(ref st) = state_store {
+                    let deltas: Vec<HourlyStatDelta> = hourly.into_values().collect();
+                    if st.upsert_hourly_stats(&deltas).await.is_err() {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+
+                since_retention += batch.len() as u64;
+                if since_retention >= 5000 {
+                    since_retention = 0;
+                    if let Some(ref ml) = monthly_logs {
+                        let _ = ml.enforce_retention(retention_days).await;
+                    }
+                    if let Some(ref st) = state_store {
+                        let cutoff_ms = (Utc::now()
+                            - chrono::Duration::days(retention_days as i64))
+                        .timestamp_millis();
+                        let _ = st.prune_closed_routes(cutoff_ms).await;
+                    }
+                }
+            }
         })
     }
 
@@ -514,6 +812,60 @@ impl LogStoreResource {
                         } else {
                             errors.fetch_add(1, Ordering::Relaxed);
                             stream = None;
+                        }
+                    }
+                }
+                "victorialogs" => {
+                    let vl = VictoriaLogsClient::new(
+                        RemoteLogReaderSpec {
+                            kind: "victorialogs".into(),
+                            endpoint: target.endpoint.clone(),
+                            token: target.token.clone(),
+                            headers: target.headers.clone(),
+                            site: target.site.clone(),
+                            node_id: target.node_id.clone(),
+                        },
+                        target.spool_path.as_deref().map(std::path::PathBuf::from),
+                        16 * 1024 * 1024,
+                    );
+                    let batch_size = target.batch_size.clamp(1, 2000);
+                    let flush_dur = Duration::from_millis(target.flush_ms.clamp(200, 30_000));
+                    let mut batch: Vec<QueryRecord> = Vec::with_capacity(batch_size);
+                    let mut ticker = tokio::time::interval(flush_dur);
+                    loop {
+                        tokio::select! {
+                            maybe = rx.recv() => {
+                                match maybe {
+                                    Some(rec) => {
+                                        batch.push((*rec).clone());
+                                        if batch.len() >= batch_size {
+                                            match vl.push_batch(&batch).await {
+                                                Ok(()) => { exported.fetch_add(batch.len() as u64, Ordering::Relaxed); }
+                                                Err(_) => { errors.fetch_add(1, Ordering::Relaxed); }
+                                            }
+                                            batch.clear();
+                                        }
+                                    }
+                                    None => {
+                                        if !batch.is_empty() {
+                                            let _ = vl.push_batch(&batch).await;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            _ = ticker.tick() => {
+                                if !batch.is_empty() {
+                                    match vl.push_batch(&batch).await {
+                                        Ok(()) => { exported.fetch_add(batch.len() as u64, Ordering::Relaxed); }
+                                        Err(_) => { errors.fetch_add(1, Ordering::Relaxed); }
+                                    }
+                                    batch.clear();
+                                }
+                                if !running.load(Ordering::Acquire) {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }

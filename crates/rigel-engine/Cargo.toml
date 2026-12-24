@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 rigel-proto = { path = "../rigel-proto" }
 rigel-core = { path = "../rigel-core" }
+rigel-storage = { path = "../rigel-storage" }
 rigel-net = { path = "../rigel-net" }
 ahash.workspace = true
 arc-swap.workspace = true
@@ -14,6 +15,7 @@ async-trait.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 dashmap.workspace = true
+flate2.workspace = true
 futures.workspace = true
 hex.workspace = true
 ipnet.workspace = true
@@ -22,9 +24,11 @@ maxminddb.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
+ruzstd.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml_ng.workspace = true
 sha2.workspace = true
 socket2.workspace = true
 tokio.workspace = true

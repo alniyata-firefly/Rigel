@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/rigel-proto",
     "crates/rigel-core",
+    "crates/rigel-storage",
     "crates/rigel-net",
     "crates/rigel-engine",
     "crates/rigel-api",
@@ -10,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Alniyata <alniyata-firefly@users.noreply.github.com>"]
@@ -25,6 +26,7 @@ bytes = "1.12"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.6", features = ["derive"] }
 dashmap = "6.2"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 futures = "0.3"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
@@ -43,6 +45,7 @@ regex = "1.12"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2", "json"] }
 ring = "0.17"
 rusqlite = { version = "0.40", features = ["bundled"] }
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 rust-embed = "8.12"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2.2"

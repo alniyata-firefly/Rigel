@@ -97,6 +97,13 @@ impl ResourceHub {
             log_stores.insert(l.id.clone(), Arc::new(LogStoreResource::build(l, stash)));
         }
 
+        // Share primary SQLite StateStore with all dynamic domain sets for SCD Type 2 persistence.
+        if let Some(state_store) = log_stores.values().find_map(|ls| ls.state_store()) {
+            for ds in domain_sets.values() {
+                ds.attach_state_store(state_store.clone());
+            }
+        }
+
         // Build per-Query-node health trackers for every Query node with `health.enabled == true`.
         let mut query_healths = HashMap::new();
         for wf in &cfg.workflows {
@@ -190,6 +197,7 @@ impl ResourceHub {
             u.start_background();
         }
         for d in self.domain_sets.values() {
+            d.restore_from_state_store().await;
             d.start_background();
         }
         for i in self.ip_sets.values() {
@@ -216,6 +224,10 @@ impl ResourceHub {
     pub async fn stop_all(&self) {
         for qh in self.query_healths.values() {
             qh.stop_background();
+        }
+        for d in self.domain_sets.values() {
+            d.stop_background();
+            d.flush_pending_routes().await;
         }
         for ls in self.log_stores.values() {
             ls.stop().await;

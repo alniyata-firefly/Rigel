@@ -49,6 +49,7 @@ const REMOTE_KIND_OPTIONS = [
   { value: 'syslog_udp', label: 'Syslog UDP (RFC 5424 / 3164)' },
   { value: 'syslog_tcp', label: 'Syslog TCP' },
   { value: 'syslog_tls', label: 'Syslog TLS (RFC 5425)' },
+  { value: 'victorialogs', label: 'VictoriaLogs (Gzip 批量)' },
   { value: 'http_json', label: 'HTTP / Webhook 批量 JSON' },
   { value: 'jsonl_file', label: 'JSONL 本地文件输出' },
 ];
@@ -57,6 +58,7 @@ const REMOTE_KIND_LABELS: Record<string, string> = {
   syslog_udp: 'Syslog UDP',
   syslog_tcp: 'Syslog TCP',
   syslog_tls: 'Syslog TLS',
+  victorialogs: 'VictoriaLogs',
   http_json: 'HTTP 批量 JSON',
   jsonl_file: 'JSONL 文件',
 };
@@ -576,6 +578,18 @@ export default function LogsPage({ config, onSaveConfig, onInspectTrace }: Props
                       />
                       <span>记录路由轨迹</span>
                     </Space>
+                    <Select
+                      style={{ width: 170 }}
+                      value={localDraft.trace_persist_mode ?? 'errors_or_slow'}
+                      onChange={(v) =>
+                        setLocalDraft({ ...localDraft, trace_persist_mode: v })
+                      }
+                      options={[
+                        { value: 'errors_or_slow', label: '轨迹落盘：异常与慢查' },
+                        { value: 'all', label: '轨迹落盘：全部记录' },
+                        { value: 'none', label: '轨迹落盘：仅内存' },
+                      ]}
+                    />
                   </Space>
 
                   <div>
@@ -594,6 +608,8 @@ export default function LogsPage({ config, onSaveConfig, onInspectTrace }: Props
                           ls.retention_days = localDraft.retention_days;
                           ls.restore_stats_on_start = localDraft.restore_stats_on_start;
                           ls.enable_trace = localDraft.enable_trace;
+                          ls.trace_persist_mode =
+                            localDraft.trace_persist_mode ?? 'errors_or_slow';
                         });
                       }}
                     >
@@ -681,7 +697,7 @@ export default function LogsPage({ config, onSaveConfig, onInspectTrace }: Props
                             {r.kind.startsWith('syslog') && (
                               <Tag>{r.format.toUpperCase()}</Tag>
                             )}
-                            {r.kind === 'http_json' && (
+                            {(r.kind === 'http_json' || r.kind === 'victorialogs') && (
                               <span className="numeric" style={{ fontSize: 12, color: 'var(--faint)' }}>
                                 每批 {formatCount(r.batch_size ?? 100)} 条
                               </span>
@@ -863,16 +879,19 @@ export default function LogsPage({ config, onSaveConfig, onInspectTrace }: Props
               addonBefore={
                 remoteModal.editing.kind === 'jsonl_file'
                   ? '文件路径'
-                  : remoteModal.editing.kind === 'http_json'
+                  : remoteModal.editing.kind === 'http_json' ||
+                      remoteModal.editing.kind === 'victorialogs'
                     ? '接口地址'
                     : '服务器地址'
               }
               placeholder={
                 remoteModal.editing.kind === 'jsonl_file'
                   ? '/var/log/rigel/queries.jsonl'
-                  : remoteModal.editing.kind === 'http_json'
-                    ? 'https://collector.example.com/ingest'
-                    : '192.0.2.10:514 或 [2001:db8::10]:514'
+                  : remoteModal.editing.kind === 'victorialogs'
+                    ? 'http://192.0.2.20:9428'
+                    : remoteModal.editing.kind === 'http_json'
+                      ? 'https://collector.example.com/ingest'
+                      : '192.0.2.10:514 或 [2001:db8::10]:514'
               }
               value={remoteModal.editing.endpoint}
               onChange={(e) =>
@@ -940,7 +959,8 @@ export default function LogsPage({ config, onSaveConfig, onInspectTrace }: Props
               </>
             )}
 
-            {remoteModal.editing.kind === 'http_json' && (
+            {(remoteModal.editing.kind === 'http_json' ||
+              remoteModal.editing.kind === 'victorialogs') && (
               <>
                 <Input.Password
                   addonBefore="Bearer Token"

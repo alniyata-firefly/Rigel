@@ -1,13 +1,25 @@
-//! Native binary & text rule-set parsers for Rigel 0.1.0:
+//! Native binary & text rule-set parsers for Rigel 0.2.0:
 //! - v2ray `geosite.dat` / `geoip.dat` (zero-dep Protobuf wire decoder)
 //! - MaxMind `.mmdb` (Country / ASN via `maxminddb` crate)
-//! - Sing-box rule-set JSON (and binary `.srs` header/uncompressed support)
+//! - Sing-box rule-set JSON & zlib-compressed binary `.srs`
+//! - Mihomo binary `.mrs` (zstd-compressed succinct domain trie & IP ranges)
+//! - Clash YAML rule-provider (`payload:`)
 //! - `china-operator-ip` / plain CIDR & domain text lists
 
+use std::collections::BTreeSet;
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rigel_core::{Result, RigelError};
+use ruzstd::decoding::StreamingDecoder;
+
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const MRS_MAGIC: [u8; 4] = *b"MRS\x01";
+const MAX_MRS_INFLATED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MRS_WORDS: usize = 1 << 18;
+const MAX_MRS_LABELS: usize = 16 * 1024 * 1024;
+const MAX_MRS_KEYS: usize = 2_000_000;
 
 // ============================================================================
 // Minimal zero-dep Protobuf wire reader (RFC / proto3 binary wire format)
@@ -400,6 +412,371 @@ pub fn parse_cidr_text(text: &str) -> Vec<IpNet> {
     out
 }
 
+/// Detect whether raw bytes look like a Zstd-framed mihomo `.mrs` binary rule-set.
+pub fn is_mrs_bytes(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(&ZSTD_MAGIC) {
+        return false;
+    }
+    let Ok(decoder) = StreamingDecoder::new_with_max_window_size(bytes, MAX_MRS_INFLATED_BYTES) else {
+        return false;
+    };
+    let mut head = Vec::with_capacity(4);
+    decoder.take(4).read_to_end(&mut head).is_ok() && head == MRS_MAGIC
+}
+
+/// Parse Clash / Mihomo YAML rule provider (`payload: [...]`).
+/// Supports classical (`DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX`,
+/// `IP-CIDR`, `IP-CIDR6`) as well as domain/ipcidr shorthand (`+.example.com`, `.example.com`, CIDR).
+pub fn parse_clash_yaml(text: &str) -> Result<(Vec<String>, Vec<IpNet>)> {
+    let val: serde_yaml_ng::Value = serde_yaml_ng::from_str(text)
+        .map_err(|e| RigelError::Config(format!("invalid Clash YAML rule-set: {e}")))?;
+    let mut domains = Vec::new();
+    let mut ips = Vec::new();
+
+    let list = val
+        .get("payload")
+        .and_then(|v| v.as_sequence())
+        .or_else(|| val.as_sequence())
+        .cloned()
+        .unwrap_or_default();
+
+    for item in list {
+        let Some(raw) = item.as_str() else { continue };
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // Classical format: TYPE,VALUE[,no-resolve]
+        if let Some((kind, rest)) = line.split_once(',') {
+            let value = rest.split(',').next().unwrap_or("").trim();
+            if value.is_empty() {
+                continue;
+            }
+            match kind.trim().to_ascii_uppercase().as_str() {
+                "DOMAIN" => domains.push(format!("full:{value}")),
+                "DOMAIN-SUFFIX" => domains.push(format!("suffix:{}", value.trim_start_matches('.'))),
+                "DOMAIN-KEYWORD" => domains.push(format!("keyword:{value}")),
+                "DOMAIN-REGEX" => domains.push(format!("regex:{value}")),
+                "IP-CIDR" | "IP-CIDR6" => {
+                    if let Ok(net) = value.parse::<IpNet>() {
+                        ips.push(net);
+                    } else if let Ok(ip) = value.parse::<IpAddr>() {
+                        ips.push(IpNet::from(ip));
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        // Shorthand IP or domain format
+        if let Ok(net) = line.parse::<IpNet>() {
+            ips.push(net);
+        } else if let Ok(ip) = line.parse::<IpAddr>() {
+            ips.push(IpNet::from(ip));
+        } else if let Some(sfx) = line.strip_prefix("+.") {
+            if !sfx.is_empty() {
+                domains.push(format!("suffix:{sfx}"));
+            }
+        } else if let Some(sfx) = line.strip_prefix('.') {
+            if !sfx.is_empty() {
+                domains.push(format!("suffix:{sfx}"));
+            }
+        } else if !line.contains('*') {
+            domains.push(format!("full:{line}"));
+        }
+    }
+
+    Ok((domains, ips))
+}
+
+/// Parse mihomo `.mrs` binary rule-set (Zstd-compressed `MRS\x01`, behavior 0 = domain, 1 = ipcidr).
+pub fn parse_mihomo_mrs(bytes: &[u8]) -> Result<(Vec<String>, Vec<IpNet>)> {
+    let decoder = StreamingDecoder::new_with_max_window_size(bytes, MAX_MRS_INFLATED_BYTES)
+        .map_err(|e| RigelError::Config(format!("invalid .mrs zstd stream: {e}")))?;
+    let mut inflated = Vec::new();
+    decoder
+        .take(MAX_MRS_INFLATED_BYTES + 1)
+        .read_to_end(&mut inflated)
+        .map_err(|e| RigelError::Config(format!("failed to inflate .mrs stream: {e}")))?;
+    if inflated.len() as u64 > MAX_MRS_INFLATED_BYTES {
+        return Err(RigelError::Config(
+            ".mrs decompressed payload exceeds 64 MiB safety limit".into(),
+        ));
+    }
+
+    fn mrs_take<'a>(buf: &'a [u8], p: &mut usize, n: usize) -> Result<&'a [u8]> {
+        let end = p
+            .checked_add(n)
+            .ok_or_else(|| RigelError::Config("truncated .mrs payload".into()))?;
+        if end > buf.len() {
+            return Err(RigelError::Config("truncated .mrs payload".into()));
+        }
+        let s = &buf[*p..end];
+        *p = end;
+        Ok(s)
+    }
+    fn mrs_read_be_len(buf: &[u8], p: &mut usize) -> Result<usize> {
+        let raw = mrs_take(buf, p, 8)?;
+        let val = i64::from_be_bytes(raw.try_into().unwrap());
+        usize::try_from(val).map_err(|_| RigelError::Config("negative .mrs length".into()))
+    }
+
+    let mut pos = 0usize;
+    if mrs_take(&inflated, &mut pos, 4)? != MRS_MAGIC {
+        return Err(RigelError::Config("invalid .mrs magic header".into()));
+    }
+    let behavior = mrs_take(&inflated, &mut pos, 1)?[0];
+    let _count = mrs_take(&inflated, &mut pos, 8)?;
+    let extra_len = mrs_read_be_len(&inflated, &mut pos)?;
+    let _extra = mrs_take(&inflated, &mut pos, extra_len)?;
+    let version = mrs_take(&inflated, &mut pos, 1)?[0];
+    if version != 1 {
+        return Err(RigelError::Config(format!(
+            "unsupported .mrs payload version {version}"
+        )));
+    }
+
+    match behavior {
+        0 => {
+            let leaves_len = mrs_read_be_len(&inflated, &mut pos)?;
+            if leaves_len == 0 || leaves_len > MAX_MRS_WORDS {
+                return Err(RigelError::Config("invalid .mrs leaves bitmap size".into()));
+            }
+            let leaves_raw = mrs_take(&inflated, &mut pos, leaves_len * 8)?;
+            let leaves: Vec<u64> = leaves_raw
+                .chunks_exact(8)
+                .map(|c| u64::from_be_bytes(c.try_into().unwrap()))
+                .collect();
+
+            let bm_len = mrs_read_be_len(&inflated, &mut pos)?;
+            if bm_len == 0 || bm_len > MAX_MRS_WORDS {
+                return Err(RigelError::Config("invalid .mrs label bitmap size".into()));
+            }
+            let bm_raw = mrs_take(&inflated, &mut pos, bm_len * 8)?;
+            let bitmap: Vec<u64> = bm_raw
+                .chunks_exact(8)
+                .map(|c| u64::from_be_bytes(c.try_into().unwrap()))
+                .collect();
+
+            let labels_len = mrs_read_be_len(&inflated, &mut pos)?;
+            if labels_len == 0 || labels_len > MAX_MRS_LABELS {
+                return Err(RigelError::Config("invalid .mrs labels length".into()));
+            }
+            let labels = mrs_take(&inflated, &mut pos, labels_len)?;
+            let keys = decode_louds_succinct_keys(&leaves, &bitmap, labels)?;
+            let domains = convert_mrs_domain_keys(&keys);
+            Ok((domains, Vec::new()))
+        }
+        1 => {
+            let range_count = mrs_read_be_len(&inflated, &mut pos)?;
+            if range_count > (inflated.len().saturating_sub(pos)) / 32 {
+                return Err(RigelError::Config("invalid .mrs ip range count".into()));
+            }
+            let mut ips = Vec::new();
+            for _ in 0..range_count {
+                let from = unmap_ipv6_bytes(mrs_take(&inflated, &mut pos, 16)?);
+                let to = unmap_ipv6_bytes(mrs_take(&inflated, &mut pos, 16)?);
+                decompose_ip_range(from, to, &mut ips);
+            }
+            Ok((Vec::new(), ips))
+        }
+        other => Err(RigelError::Config(format!(
+            "unsupported .mrs behavior byte {other}"
+        ))),
+    }
+}
+
+fn bit_is_set(words: &[u64], idx: usize) -> bool {
+    words
+        .get(idx / 64)
+        .is_some_and(|w| (w & (1u64 << (idx % 64))) != 0)
+}
+
+/// Walk a LOUDS-encoded succinct trie `(leaves, label_bitmap, labels)` used by mihomo `.mrs`
+/// domain sets and extract all byte keys.
+fn decode_louds_succinct_keys(
+    leaves: &[u64],
+    label_bitmap: &[u64],
+    labels: &[u8],
+) -> Result<Vec<Vec<u8>>> {
+    let n = labels.len();
+    // Precompute child start index for each node via `select0` on `label_bitmap`.
+    // In mihomo's succinct set: each node i has a run of 1-bits followed by a single 0-bit in
+    // `label_bitmap`, marking its outgoing edges in `labels`.
+    let mut node_starts: Vec<usize> = Vec::with_capacity(n + 2);
+    node_starts.push(0);
+    let total_bits = label_bitmap.len().saturating_mul(64);
+    let mut cur_label = 0usize;
+    let mut bit_idx = 0usize;
+    while bit_idx < total_bits && cur_label <= n {
+        if bit_is_set(label_bitmap, bit_idx) {
+            cur_label += 1;
+        } else {
+            node_starts.push(cur_label);
+            if cur_label == n {
+                break;
+            }
+        }
+        bit_idx += 1;
+    }
+
+    let mut out = Vec::new();
+    let mut stack: Vec<(usize, Vec<u8>)> = vec![(0, Vec::new())];
+    while let Some((node_id, prefix)) = stack.pop() {
+        if out.len() >= MAX_MRS_KEYS {
+            break;
+        }
+        if bit_is_set(leaves, node_id) && !prefix.is_empty() {
+            out.push(prefix.clone());
+        }
+        let Some(&start) = node_starts.get(node_id) else {
+            continue;
+        };
+        let end = node_starts
+            .get(node_id + 1)
+            .copied()
+            .unwrap_or(n)
+            .min(n);
+        for edge_idx in (start..end).rev() {
+            let child_node = edge_idx + 1;
+            if prefix.len() < 512 {
+                let mut next = prefix.clone();
+                next.push(labels[edge_idx]);
+                stack.push((child_node, next));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn convert_mrs_domain_keys(keys: &[Vec<u8>]) -> Vec<String> {
+    let mut exact = BTreeSet::new();
+    let mut sub_only = BTreeSet::new();
+    let mut extra_regex = Vec::new();
+
+    for raw in keys {
+        if raw.is_empty() || !raw.is_ascii() {
+            continue;
+        }
+        let decoded: String = raw
+            .iter()
+            .rev()
+            .map(|b| char::from(b.to_ascii_lowercase()))
+            .collect();
+        let (is_sub, name) = match decoded.strip_prefix("+.") {
+            Some(rest) => (true, rest),
+            None => (false, decoded.as_str()),
+        };
+        if name.is_empty() || name.starts_with('.') || name.ends_with('.') || name.contains("..") {
+            continue;
+        }
+        if name.contains('*') {
+            let pat = name
+                .split('.')
+                .map(|lbl| if lbl == "*" { "[^.]+" } else { lbl })
+                .collect::<Vec<_>>()
+                .join("\\.");
+            let lead = if is_sub { ".+\\." } else { "" };
+            extra_regex.push(format!("regex:^{lead}{pat}$"));
+        } else if is_sub {
+            sub_only.insert(name.to_string());
+        } else {
+            exact.insert(name.to_string());
+        }
+    }
+
+    let mut out = Vec::with_capacity(exact.len() + sub_only.len() + extra_regex.len());
+    for name in &exact {
+        if sub_only.remove(name) {
+            out.push(format!("suffix:{name}"));
+        } else {
+            out.push(format!("full:{name}"));
+        }
+    }
+    for name in sub_only {
+        let escaped = name.replace('.', "\\.");
+        out.push(format!("regex:^.+\\.{escaped}$"));
+    }
+    out.extend(extra_regex);
+    out
+}
+
+fn unmap_ipv6_bytes(bytes: &[u8]) -> IpAddr {
+    let arr: [u8; 16] = bytes.try_into().unwrap_or([0; 16]);
+    let v6 = Ipv6Addr::from(arr);
+    match v6.to_ipv4_mapped() {
+        Some(v4) => IpAddr::V4(v4),
+        None => IpAddr::V6(v6),
+    }
+}
+
+fn decompose_ip_range(from: IpAddr, to: IpAddr, out: &mut Vec<IpNet>) {
+    match (from, to) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            let mut cur = u32::from(a);
+            let end = u32::from(b);
+            if cur > end {
+                return;
+            }
+            while cur <= end {
+                let tz = cur.trailing_zeros().min(32);
+                let mut prefix = 32 - tz;
+                while prefix < 32 {
+                    let span = 1u64 << (32 - prefix);
+                    if (cur as u64) + span - 1 <= end as u64 {
+                        break;
+                    }
+                    prefix += 1;
+                }
+                if let Ok(net) = Ipv4Net::new(Ipv4Addr::from(cur), prefix as u8) {
+                    out.push(IpNet::V4(net));
+                }
+                let span = 1u64 << (32 - prefix);
+                if (cur as u64) + span > u32::MAX as u64 {
+                    break;
+                }
+                cur = ((cur as u64) + span) as u32;
+            }
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            let mut cur = u128::from(a);
+            let end = u128::from(b);
+            if cur > end {
+                return;
+            }
+            while cur <= end {
+                let tz = cur.trailing_zeros().min(128);
+                let mut prefix = 128 - tz;
+                while prefix < 128 {
+                    let host_bits = 128 - prefix;
+                    let mask = if host_bits == 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << host_bits) - 1
+                    };
+                    if cur.saturating_add(mask) <= end && (cur & mask) == 0 {
+                        break;
+                    }
+                    prefix += 1;
+                }
+                if let Ok(net) = Ipv6Net::new(Ipv6Addr::from(cur), prefix as u8) {
+                    out.push(IpNet::V6(net));
+                }
+                let host_bits = 128 - prefix;
+                if host_bits == 128 {
+                    break;
+                }
+                let step = 1u128 << host_bits;
+                match cur.checked_add(step) {
+                    Some(next) => cur = next,
+                    None => break,
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,5 +841,37 @@ mod tests {
 
         let nets = parse_v2ray_geoip(&geoip, Some("cn")).unwrap();
         assert_eq!(nets, vec!["223.5.5.0/24".parse::<IpNet>().unwrap()]);
+    }
+
+    #[test]
+    fn parses_clash_yaml_and_ip_range_decomposition() {
+        let yaml = r#"
+payload:
+  - 'DOMAIN,exact.example.com'
+  - 'DOMAIN-SUFFIX,bilibili.com'
+  - 'DOMAIN-KEYWORD,qqmusic'
+  - '+.taobao.com'
+  - 'IP-CIDR,223.5.5.0/24,no-resolve'
+  - 'IP-CIDR6,2400:3200::/32,no-resolve'
+"#;
+        let (doms, ips) = parse_clash_yaml(yaml).unwrap();
+        assert_eq!(
+            doms,
+            vec![
+                "full:exact.example.com",
+                "suffix:bilibili.com",
+                "keyword:qqmusic",
+                "suffix:taobao.com",
+            ]
+        );
+        assert_eq!(ips.len(), 2);
+
+        let mut decomposed = Vec::new();
+        decompose_ip_range(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 255)),
+            &mut decomposed,
+        );
+        assert_eq!(decomposed, vec!["192.0.2.0/24".parse::<IpNet>().unwrap()]);
     }
 }
