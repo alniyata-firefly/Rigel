@@ -876,7 +876,7 @@ async fn recv_udp_pktinfo_linux(
             msg.msg_iov = &mut iov;
             msg.msg_iovlen = 1;
             msg.msg_control = cmsg_buf.as_mut_ptr().cast();
-            msg.msg_controllen = cmsg_buf.len();
+            msg.msg_controllen = cmsg_buf.len() as _;
 
             let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
             if n < 0 {
@@ -937,15 +937,14 @@ async fn send_udp_pktinfo_linux(
                 match pktinfo {
                     PktInfo::V4(mut v4) if peer.is_ipv4() => {
                         v4.ipi_spec_dst = v4.ipi_addr;
-                        let space = libc::CMSG_SPACE(std::mem::size_of::<libc::in_pktinfo>() as u32)
-                            as usize;
+                        let space = libc::CMSG_SPACE(std::mem::size_of::<libc::in_pktinfo>() as u32);
                         msg.msg_control = cmsg_buf.as_mut_ptr().cast();
-                        msg.msg_controllen = space;
+                        msg.msg_controllen = space as _;
                         let cmsg = libc::CMSG_FIRSTHDR(&msg);
                         (*cmsg).cmsg_level = libc::IPPROTO_IP;
                         (*cmsg).cmsg_type = libc::IP_PKTINFO;
                         (*cmsg).cmsg_len =
-                            libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32) as usize;
+                            libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32) as _;
                         std::ptr::write_unaligned(
                             libc::CMSG_DATA(cmsg) as *mut libc::in_pktinfo,
                             v4,
@@ -953,16 +952,14 @@ async fn send_udp_pktinfo_linux(
                     }
                     PktInfo::V6(v6) if peer.is_ipv6() => {
                         let space =
-                            libc::CMSG_SPACE(std::mem::size_of::<libc::in6_pktinfo>() as u32)
-                                as usize;
+                            libc::CMSG_SPACE(std::mem::size_of::<libc::in6_pktinfo>() as u32);
                         msg.msg_control = cmsg_buf.as_mut_ptr().cast();
-                        msg.msg_controllen = space;
+                        msg.msg_controllen = space as _;
                         let cmsg = libc::CMSG_FIRSTHDR(&msg);
                         (*cmsg).cmsg_level = libc::IPPROTO_IPV6;
                         (*cmsg).cmsg_type = libc::IPV6_PKTINFO;
                         (*cmsg).cmsg_len =
-                            libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as u32)
-                                as usize;
+                            libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as u32) as _;
                         std::ptr::write_unaligned(
                             libc::CMSG_DATA(cmsg) as *mut libc::in6_pktinfo,
                             v6,
