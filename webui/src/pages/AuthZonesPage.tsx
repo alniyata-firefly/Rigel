@@ -63,8 +63,8 @@ const REVISION_SOURCE_LABELS: Record<string, string> = {
 
 const TSIG_SCOPE_LABELS: Record<string, string> = {
   both: '区域传送与动态更新',
-  transfer: '仅区域传送 (AXFR/NOTIFY)',
-  update: '仅动态更新 (RFC 2136)',
+  transfer: '仅区域传送',
+  update: '仅动态更新',
 };
 
 function generateBase64Secret(bytes = 32): string {
@@ -73,13 +73,6 @@ function generateBase64Secret(bytes = 32): string {
   let bin = '';
   for (let i = 0; i < arr.length; i++) bin += String.fromCharCode(arr[i]);
   return btoa(bin);
-}
-
-function splitLines(raw: string): string[] {
-  return raw
-    .split(/[\n,]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
 }
 
 export default function AuthZonesPage({ onRefresh }: Props) {
@@ -197,7 +190,7 @@ export default function AuthZonesPage({ onRefresh }: Props) {
     setRecordsDrawer({
       open: true,
       zone: b.zone,
-      records: b.records.map((r) => ({ ...r })),
+      records: (b.records ?? []).map((r) => ({ ...r })),
       filter: '',
       saving: false,
     });
@@ -340,14 +333,14 @@ export default function AuthZonesPage({ onRefresh }: Props) {
                       ),
                     },
                     {
-                      title: '主域名 (Origin)',
+                      title: '主域名',
                       render: (_, b) => (
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                           <span className="mono" style={{ fontWeight: 600 }}>
                             {b.zone.origin}
                           </span>
                           <Tag color={b.zone.kind === 'primary' ? 'blue' : 'purple'}>
-                            {b.zone.kind === 'primary' ? '主区域 (Primary)' : '辅区域 (Secondary)'}
+                            {b.zone.kind === 'primary' ? '主区域' : '辅区域'}
                           </Tag>
                         </div>
                       ),
@@ -360,21 +353,21 @@ export default function AuthZonesPage({ onRefresh }: Props) {
                     {
                       title: '记录数',
                       width: 90,
-                      render: (_, b) => <span className="numeric">{b.records.length}</span>,
+                      render: (_, b) => <span className="numeric">{(b.records ?? []).length}</span>,
                     },
                     {
                       title: '同步与鉴权',
                       render: (_, b) => (
                         <Space size={4} wrap>
                           {b.zone.tsig_key_name && <Tag color="geekblue">TSIG: {b.zone.tsig_key_name}</Tag>}
-                          {b.zone.kind === 'primary' && b.zone.also_notify.length > 0 && (
-                            <Tag>NOTIFY {b.zone.also_notify.length} 目标</Tag>
+                          {b.zone.kind === 'primary' && (b.zone.also_notify ?? []).length > 0 && (
+                            <Tag>NOTIFY {(b.zone.also_notify ?? []).length} 目标</Tag>
                           )}
-                          {b.zone.kind === 'primary' && b.zone.allow_update.length > 0 && (
+                          {b.zone.kind === 'primary' && (b.zone.allow_update ?? []).length > 0 && (
                             <Tag color="green">动态更新</Tag>
                           )}
-                          {b.zone.kind === 'secondary' && b.zone.primary_addrs.length > 0 && (
-                            <Tag>主节点 {b.zone.primary_addrs[0]}</Tag>
+                          {b.zone.kind === 'secondary' && (b.zone.primary_addrs ?? []).length > 0 && (
+                            <Tag>主节点 {(b.zone.primary_addrs ?? [])[0]}</Tag>
                           )}
                         </Space>
                       ),
@@ -553,7 +546,7 @@ export default function AuthZonesPage({ onRefresh }: Props) {
                       render: (v: string) => TSIG_SCOPE_LABELS[v] ?? v,
                     },
                     {
-                      title: '密钥内容 (Base64)',
+                      title: '密钥内容',
                       dataIndex: 'secret_b64',
                       render: (v: string) => (
                         <span className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
@@ -633,8 +626,8 @@ export default function AuthZonesPage({ onRefresh }: Props) {
                   setZoneModal({ open: true, editing: { ...zoneModal.editing!, kind: v } })
                 }
                 options={[
-                  { value: 'primary', label: '主区域 (Primary)' },
-                  { value: 'secondary', label: '辅区域 (Secondary)' },
+                  { value: 'primary', label: '主区域' },
+                  { value: 'secondary', label: '辅区域' },
                 ]}
               />
               <Select
@@ -647,7 +640,7 @@ export default function AuthZonesPage({ onRefresh }: Props) {
                   })
                 }
                 options={[
-                  { value: 'yyyymmddnn', label: '日期序列 (YYYYMMDDnn)' },
+                  { value: 'yyyymmddnn', label: '日期序列' },
                   { value: 'unix', label: 'Unix 时间戳' },
                   { value: 'increment', label: '自增序列' },
                 ]}
@@ -747,48 +740,63 @@ export default function AuthZonesPage({ onRefresh }: Props) {
               <>
                 <div>
                   <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>
-                    允许区域传送 CIDR (allow_transfer，逗号或换行分隔)
+                    允许区域传送网段
                   </div>
-                  <Input.TextArea
-                    rows={2}
-                    placeholder="192.0.2.0/24, 198.51.100.5/32"
-                    value={zoneModal.editing.allow_transfer.join(', ')}
-                    onChange={(e) =>
+                  <Select
+                    mode="tags"
+                    style={{ width: '100%' }}
+                    tokenSeparators={[',', ' ', '\n']}
+                    placeholder="192.0.2.0/24"
+                    value={zoneModal.editing.allow_transfer ?? []}
+                    onChange={(list) =>
                       setZoneModal({
                         open: true,
-                        editing: { ...zoneModal.editing!, allow_transfer: splitLines(e.target.value) },
+                        editing: {
+                          ...zoneModal.editing!,
+                          allow_transfer: list.map((x) => x.trim()).filter(Boolean),
+                        },
                       })
                     }
                   />
                 </div>
                 <div>
                   <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>
-                    变更主动通知目标 (also_notify，支持 IP:端口 或 [IPv6]:端口)
+                    主动通知目标
                   </div>
-                  <Input.TextArea
-                    rows={2}
-                    placeholder="198.51.100.5:53, [2001:db8::5]:53"
-                    value={zoneModal.editing.also_notify.join(', ')}
-                    onChange={(e) =>
+                  <Select
+                    mode="tags"
+                    style={{ width: '100%' }}
+                    tokenSeparators={[',', ' ', '\n']}
+                    placeholder="198.51.100.5:53"
+                    value={zoneModal.editing.also_notify ?? []}
+                    onChange={(list) =>
                       setZoneModal({
                         open: true,
-                        editing: { ...zoneModal.editing!, also_notify: splitLines(e.target.value) },
+                        editing: {
+                          ...zoneModal.editing!,
+                          also_notify: list.map((x) => x.trim()).filter(Boolean),
+                        },
                       })
                     }
                   />
                 </div>
                 <div>
                   <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>
-                    允许 RFC 2136 动态更新 CIDR (allow_update)
+                    允许动态更新网段
                   </div>
-                  <Input.TextArea
-                    rows={2}
-                    placeholder="127.0.0.1/32, ::1/128"
-                    value={zoneModal.editing.allow_update.join(', ')}
-                    onChange={(e) =>
+                  <Select
+                    mode="tags"
+                    style={{ width: '100%' }}
+                    tokenSeparators={[',', ' ', '\n']}
+                    placeholder="127.0.0.1/32"
+                    value={zoneModal.editing.allow_update ?? []}
+                    onChange={(list) =>
                       setZoneModal({
                         open: true,
-                        editing: { ...zoneModal.editing!, allow_update: splitLines(e.target.value) },
+                        editing: {
+                          ...zoneModal.editing!,
+                          allow_update: list.map((x) => x.trim()).filter(Boolean),
+                        },
                       })
                     }
                   />
@@ -797,16 +805,21 @@ export default function AuthZonesPage({ onRefresh }: Props) {
             ) : (
               <div>
                 <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>
-                  主区域服务器地址列表 (primary_addrs，支持 IP:端口 或 [IPv6]:端口)
+                  主区域服务器地址
                 </div>
-                <Input.TextArea
-                  rows={2}
-                  placeholder="192.0.2.2:53, [2001:db8::2]:53"
-                  value={zoneModal.editing.primary_addrs.join(', ')}
-                  onChange={(e) =>
+                <Select
+                  mode="tags"
+                  style={{ width: '100%' }}
+                  tokenSeparators={[',', ' ', '\n']}
+                  placeholder="192.0.2.2:53"
+                  value={zoneModal.editing.primary_addrs ?? []}
+                  onChange={(list) =>
                     setZoneModal({
                       open: true,
-                      editing: { ...zoneModal.editing!, primary_addrs: splitLines(e.target.value) },
+                      editing: {
+                        ...zoneModal.editing!,
+                        primary_addrs: list.map((x) => x.trim()).filter(Boolean),
+                      },
                     })
                   }
                 />
@@ -985,7 +998,7 @@ export default function AuthZonesPage({ onRefresh }: Props) {
                 },
               },
               {
-                title: '视图 (View)',
+                title: '视图',
                 width: 105,
                 render: (_, r) => {
                   const realIdx = recordsDrawer.records.indexOf(r);
@@ -1111,7 +1124,7 @@ export default function AuthZonesPage({ onRefresh }: Props) {
           dataSource={revModal.items}
           columns={[
             {
-              title: '序列号 (Serial)',
+              title: '序列号',
               dataIndex: 'serial',
               render: (v: number) => <span className="mono">{v}</span>,
             },

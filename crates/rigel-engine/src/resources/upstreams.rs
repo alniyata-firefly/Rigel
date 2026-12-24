@@ -763,8 +763,24 @@ impl UpstreamGroupResource {
         let mut consensus_votes: HashMap<String, (usize, String, u32, Message)> = HashMap::new();
         let mut last_err: Option<RigelError> = None;
         let total_launched = pending_slots.len();
+        let mut negative_deadline: Option<tokio::time::Instant> = None;
 
-        while let Some((idx, slot, elapsed_us, res)) = futs.next().await {
+        loop {
+            let next_item = if let Some(deadline) = negative_deadline {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(rem, futs.next()).await {
+                    Ok(item) => item,
+                    Err(_) => break,
+                }
+            } else {
+                futs.next().await
+            };
+            let Some((idx, slot, elapsed_us, res)) = next_item else {
+                break;
+            };
             completed[idx] = true;
             let rtt_ms = (elapsed_us / 1000).min(u32::MAX as u64) as u32;
             match res {
@@ -796,6 +812,11 @@ impl UpstreamGroupResource {
                             };
                             if should_replace {
                                 best = Some((slot.spec.id.clone(), rtt_ms, msg, disp, is_sinkhole));
+                            }
+                            if disp.negative_kind().is_some() && negative_deadline.is_none() {
+                                negative_deadline = Some(
+                                    tokio::time::Instant::now() + Duration::from_millis(200),
+                                );
                             }
                         }
                         SelectionPolicy::Consensus => {
@@ -919,8 +940,24 @@ pub async fn race_merge_groups(
     let mut primary: Option<(Message, QueryContext, ResponseDisposition)> = None;
     let mut extras: Vec<Message> = Vec::new();
     let mut last_err: Option<RigelError> = None;
+    let mut negative_deadline: Option<tokio::time::Instant> = None;
 
-    while let Some((res, sub)) = futs.next().await {
+    loop {
+        let next_item = if let Some(deadline) = negative_deadline {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, futs.next()).await {
+                Ok(item) => item,
+                Err(_) => break,
+            }
+        } else {
+            futs.next().await
+        };
+        let Some((res, sub)) = next_item else {
+            break;
+        };
         match res {
             Ok(()) => {
                 if let Some(msg) = sub.response.clone() {
@@ -932,6 +969,12 @@ pub async fn race_merge_groups(
                     }
                     if primary.is_none() {
                         primary = Some((msg, sub, disp));
+                    }
+                    if disp.negative_kind().is_some() && negative_deadline.is_none() {
+                        negative_deadline = Some(
+                            tokio::time::Instant::now()
+                                + aggregate_window.max(Duration::from_millis(120)),
+                        );
                     }
                 }
             }
@@ -973,6 +1016,111 @@ pub async fn race_merge_groups(
     }
 
     Err(last_err.unwrap_or_else(|| RigelError::Network("all race_merge groups failed".into())))
+}
+
+/// Fan out a single query across multiple `(UpstreamGroupResource, Option<ClientSubnet>)` branches
+/// (e.g. multi-ISP egress probes on a single public DoH upstream) and merge positive A/AAAA pools.
+pub async fn race_merge_probe_branches(
+    branches: Vec<(Arc<UpstreamGroupResource>, Option<ClientSubnet>)>,
+    ctx: &mut QueryContext,
+    aggregate_window: Duration,
+    max_ips: usize,
+) -> Result<()> {
+    let question = ctx.first_query().cloned();
+    let qtype = ctx.first_qtype().unwrap_or(RecordType::A);
+    let mut futs = FuturesUnordered::new();
+
+    for (grp, ecs_opt) in branches {
+        let mut req = ctx.request.clone();
+        if let Some(cs) = ecs_opt {
+            set_ecs(&mut req, Some(cs));
+        }
+        let mut sub = ctx.fork_for_subquery(req);
+        futs.push(async move {
+            let res = grp.query_ctx(&mut sub).await;
+            (res, sub)
+        });
+    }
+
+    let mut primary: Option<(Message, QueryContext, ResponseDisposition)> = None;
+    let mut extras: Vec<Message> = Vec::new();
+    let mut last_err: Option<RigelError> = None;
+    let mut negative_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let next_item = if let Some(deadline) = negative_deadline {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, futs.next()).await {
+                Ok(item) => item,
+                Err(_) => break,
+            }
+        } else {
+            futs.next().await
+        };
+        let Some((res, sub)) = next_item else {
+            break;
+        };
+        match res {
+            Ok(()) => {
+                if let Some(msg) = sub.response.clone() {
+                    let disp = classify_response(&msg, question.as_ref());
+                    let is_sink = is_unspecified_only_answer(&msg);
+                    if disp.is_complete_positive() && !is_sink {
+                        primary = Some((msg, sub, disp));
+                        break;
+                    }
+                    if primary.is_none() {
+                        primary = Some((msg, sub, disp));
+                    }
+                    if disp.negative_kind().is_some() && negative_deadline.is_none() {
+                        negative_deadline = Some(
+                            tokio::time::Instant::now()
+                                + aggregate_window.max(Duration::from_millis(120)),
+                        );
+                    }
+                }
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    if let Some((mut base_msg, mut base_sub, disp)) = primary {
+        if disp.is_complete_positive()
+            && !aggregate_window.is_zero()
+            && matches!(qtype, RecordType::A | RecordType::AAAA)
+        {
+            let deadline = tokio::time::Instant::now() + aggregate_window;
+            loop {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(rem, futs.next()).await {
+                    Ok(Some((Ok(()), sub))) => {
+                        if let Some(m) = sub.response
+                            && classify_response(&m, question.as_ref()).is_complete_positive()
+                            && !is_unspecified_only_answer(&m)
+                        {
+                            extras.push(m);
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            if !extras.is_empty() {
+                merge_positive_addresses(&mut base_msg, &extras, qtype, max_ips);
+            }
+        }
+        base_sub.set_response(base_msg);
+        ctx.merge_from_branch(base_sub);
+        return Ok(());
+    }
+
+    Err(last_err.unwrap_or_else(|| RigelError::Network("all egress-probe branches failed".into())))
 }
 
 // ============================================================================

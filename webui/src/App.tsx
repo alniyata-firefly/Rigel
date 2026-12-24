@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Component, useCallback, useEffect, useState } from 'react';
+import type { ErrorInfo, ReactNode } from 'react';
 import { App as AntApp, Button, ConfigProvider, message, theme as antTheme } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import {
@@ -8,6 +9,7 @@ import {
   LayoutDashboard,
   LogOut,
   Monitor,
+  MonitorSmartphone,
   Moon,
   RefreshCw,
   ScrollText,
@@ -27,14 +29,59 @@ import type {
 import RigelLogo from './components/RigelLogo';
 import AuthGate from './components/AuthGate';
 import OverviewPage from './pages/OverviewPage';
+import ClientsPage from './pages/ClientsPage';
 import FlowPage from './pages/FlowPage';
 import ResourcesPage from './pages/ResourcesPage';
 import AuthZonesPage from './pages/AuthZonesPage';
 import LogsPage from './pages/LogsPage';
 import SystemPage from './pages/SystemPage';
 
-type NavKey = 'overview' | 'flow' | 'resources' | 'auth_zones' | 'logs' | 'system';
+type NavKey = 'overview' | 'clients' | 'logs' | 'flow' | 'auth_zones' | 'resources' | 'system';
 type ThemePref = 'light' | 'dark' | 'system';
+
+class PageErrorBoundary extends Component<
+  { resetKey: string; children: ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('Rigel UI render error:', error, info);
+  }
+
+  componentDidUpdate(prevProps: { resetKey: string }) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="section-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ fontWeight: 600, color: 'var(--danger)' }}>页面渲染异常</div>
+          <div className="mono" style={{ fontSize: 12.5, color: 'var(--muted)' }}>
+            {this.state.error.message}
+          </div>
+          <div>
+            <Button
+              size="small"
+              className="rigel-btn"
+              onClick={() => this.setState({ error: null })}
+            >
+              重试渲染
+            </Button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export interface HighlightTraceState {
   workflowId: string;
@@ -44,10 +91,11 @@ export interface HighlightTraceState {
 
 const NAV_ITEMS: { key: NavKey; label: string; icon: typeof LayoutDashboard }[] = [
   { key: 'overview', label: '系统概览', icon: LayoutDashboard },
-  { key: 'flow', label: '流程编排', icon: Workflow },
-  { key: 'resources', label: '资源管理', icon: Database },
-  { key: 'auth_zones', label: '权威区域', icon: Globe2 },
+  { key: 'clients', label: '客户端列表', icon: MonitorSmartphone },
   { key: 'logs', label: '系统日志', icon: ScrollText },
+  { key: 'flow', label: '流程编排', icon: Workflow },
+  { key: 'auth_zones', label: '权威区域', icon: Globe2 },
+  { key: 'resources', label: '资源管理', icon: Database },
   { key: 'system', label: '系统设置', icon: SlidersHorizontal },
 ];
 
@@ -189,17 +237,6 @@ export default function App() {
 
   const activeNav = NAV_ITEMS.find((n) => n.key === nav) ?? NAV_ITEMS[0];
 
-  const totalResources = configRes
-    ? configRes.config.resources.upstreams.length +
-      configRes.config.resources.domain_sets.length +
-      configRes.config.resources.ip_sets.length +
-      configRes.config.resources.adblocks.length +
-      configRes.config.resources.local_dns.length +
-      configRes.config.resources.caches.length +
-      configRes.config.resources.optimizers.length +
-      configRes.config.resources.rate_limits.length
-    : 0;
-
   return (
     <ConfigProvider
       locale={zhCN}
@@ -277,19 +314,6 @@ export default function App() {
                     >
                       <Icon size={17} strokeWidth={1.75} />
                       <span>{item.label}</span>
-                      {item.key === 'flow' && (
-                        <span className="nav-badge numeric">
-                          {configRes?.config.workflows.length ?? 0}
-                        </span>
-                      )}
-                      {item.key === 'resources' && (
-                        <span className="nav-badge numeric">{totalResources}</span>
-                      )}
-                      {item.key === 'auth_zones' && (
-                        <span className="nav-badge numeric">
-                          {overview?.resources.auth_zones?.zone_count ?? 0}
-                        </span>
-                      )}
                     </button>
                   );
                 })}
@@ -404,48 +428,56 @@ export default function App() {
               )}
 
               <main className="workspace-main">
-                {nav === 'overview' && (
-                  <OverviewPage overview={overview} config={configRes?.config ?? null} />
-                )}
-                {nav === 'flow' && (
-                  <FlowPage
-                    config={configRes?.config ?? null}
-                    schema={schema}
-                    overview={overview}
-                    dark={dark}
-                    highlightTrace={highlightTrace}
-                    onClearTrace={() => setHighlightTrace(null)}
-                    onInspectTrace={openTraceInFlow}
-                    onSaveConfig={saveConfig}
-                    onRefresh={refreshAll}
-                  />
-                )}
-                {nav === 'resources' && (
-                  <ResourcesPage
-                    config={configRes?.config ?? null}
-                    overview={overview}
-                    onSaveConfig={saveConfig}
-                    onRefresh={refreshAll}
-                  />
-                )}
-                {nav === 'auth_zones' && <AuthZonesPage onRefresh={refreshAll} />}
-                {nav === 'logs' && (
-                  <LogsPage
-                    config={configRes?.config ?? null}
-                    overview={overview}
-                    onSaveConfig={saveConfig}
-                    onInspectTrace={openTraceInFlow}
-                  />
-                )}
-                {nav === 'system' && (
-                  <SystemPage
-                    configRes={configRes}
-                    overview={overview}
-                    username={authStatus.username ?? 'admin'}
-                    onSaveConfig={saveConfig}
-                    onRefresh={refreshAll}
-                  />
-                )}
+                <PageErrorBoundary resetKey={nav}>
+                  {nav === 'overview' && (
+                    <OverviewPage overview={overview} config={configRes?.config ?? null} />
+                  )}
+                  {nav === 'clients' && (
+                    <ClientsPage
+                      config={configRes?.config ?? null}
+                      overview={overview}
+                      onSaveConfig={saveConfig}
+                    />
+                  )}
+                  {nav === 'flow' && (
+                    <FlowPage
+                      config={configRes?.config ?? null}
+                      schema={schema}
+                      overview={overview}
+                      dark={dark}
+                      highlightTrace={highlightTrace}
+                      onClearTrace={() => setHighlightTrace(null)}
+                      onInspectTrace={openTraceInFlow}
+                      onSaveConfig={saveConfig}
+                      onRefresh={refreshAll}
+                    />
+                  )}
+                  {nav === 'resources' && (
+                    <ResourcesPage
+                      config={configRes?.config ?? null}
+                      overview={overview}
+                      onSaveConfig={saveConfig}
+                      onRefresh={refreshAll}
+                    />
+                  )}
+                  {nav === 'auth_zones' && <AuthZonesPage onRefresh={refreshAll} />}
+                  {nav === 'logs' && (
+                    <LogsPage
+                      config={configRes?.config ?? null}
+                      overview={overview}
+                      onInspectTrace={openTraceInFlow}
+                    />
+                  )}
+                  {nav === 'system' && (
+                    <SystemPage
+                      configRes={configRes}
+                      overview={overview}
+                      username={authStatus.username ?? 'admin'}
+                      onSaveConfig={saveConfig}
+                      onRefresh={refreshAll}
+                    />
+                  )}
+                </PageErrorBoundary>
               </main>
             </div>
           </div>

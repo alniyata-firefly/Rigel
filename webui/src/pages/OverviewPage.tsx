@@ -475,7 +475,14 @@ export default function OverviewPage({ overview, config }: Props) {
           groupId: g.id,
           groupName: cfgGroup?.name || g.name || g.id,
           degraded: degradedGroupIds.has(g.id),
-          ...u,
+          id: u.id,
+          addr: u.addr,
+          proxy: u.proxy ?? null,
+          queries: u.queries ?? 0,
+          errors: u.errors ?? 0,
+          inflight: u.inflight ?? 0,
+          ewma_rtt_ms: u.avg_latency_ms ?? u.ewma_rtt_ms ?? 0,
+          in_backoff: Boolean(u.in_backoff),
         });
       }
     }

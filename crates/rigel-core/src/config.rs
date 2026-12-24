@@ -183,6 +183,8 @@ pub struct ResourcesConfig {
     #[serde(default)]
     pub upstreams: Vec<UpstreamGroupConfig>,
     #[serde(default)]
+    pub egress_probes: Vec<EgressProbeConfig>,
+    #[serde(default)]
     pub domain_sets: Vec<DomainSetConfig>,
     #[serde(default)]
     pub ip_sets: Vec<IpSetConfig>,
@@ -198,6 +200,48 @@ pub struct ResourcesConfig {
     pub rate_limits: Vec<RateLimitConfig>,
     #[serde(default)]
     pub log_stores: Vec<LogStoreConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EgressProbeConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional IP DSCP packet mark (`0..=63`, sets `IP_TOS` on IPv4 and `IPV6_TCLASS` on IPv6).
+    #[serde(default)]
+    pub dscp: Option<u8>,
+    /// Optional Linux `SO_MARK` for local policy routing.
+    #[serde(default)]
+    pub so_mark: Option<u32>,
+    /// Optional Linux egress network interface (`SO_BINDTODEVICE`).
+    #[serde(default)]
+    pub bind_interface: Option<String>,
+    /// Optional source IPv4 bind address.
+    #[serde(default)]
+    pub bind_ip: Option<String>,
+    /// Optional source IPv6 bind address.
+    #[serde(default)]
+    pub bind_ip_v6: Option<String>,
+    /// Multi-fallback IPv4 probe URLs (`https://...`, `http://...`, `dns://host:port/qname`).
+    #[serde(default)]
+    pub probe_urls_v4: Vec<String>,
+    /// Multi-fallback IPv6 probe URLs (`https://...`, `http://...`, `dns://[host]:port/qname`).
+    #[serde(default)]
+    pub probe_urls_v6: Vec<String>,
+    /// Optional static fallback IPv4 ECS CIDR/IP when probes fail or are unset.
+    #[serde(default)]
+    pub fallback_v4: Option<String>,
+    /// Optional static fallback IPv6 ECS CIDR/IP when probes fail or are unset.
+    #[serde(default)]
+    pub fallback_v6: Option<String>,
+    #[serde(default = "default_v4_ecs_prefix")]
+    pub v4_prefix: u8,
+    #[serde(default = "default_v6_ecs_prefix")]
+    pub v6_prefix: u8,
+    #[serde(default = "default_ecs_refresh")]
+    pub refresh_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -410,6 +454,12 @@ pub struct LocalDnsConfig {
     pub enable_mdns: bool,
     #[serde(default)]
     pub enable_llmnr: bool,
+    /// Automatically record private/LAN clients that query Rigel into the client directory.
+    #[serde(default = "default_true")]
+    pub auto_track_clients: bool,
+    /// Optional upstream DNS servers (e.g. gateway `192.0.2.1:53`) used for async PTR hostname lookup.
+    #[serde(default)]
+    pub ptr_resolvers: Vec<String>,
     #[serde(default = "default_hosts_ttl")]
     pub ttl: u32,
     #[serde(default = "default_true")]
@@ -754,10 +804,13 @@ impl Default for QueryHealthConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct EcsTransformConfig {
-    /// "preset" | "client" | "strip" | "strip_and_preset"
+    /// "preset" | "client" | "strip" | "strip_and_preset" | "probe"
     pub mode: String,
     #[serde(default)]
     pub preset: Option<String>,
+    /// Egress probe ID when `mode == "probe"`.
+    #[serde(default)]
+    pub probe_id: Option<String>,
     #[serde(default = "default_v4_ecs_prefix")]
     pub v4_mask: u8,
     #[serde(default = "default_v6_ecs_prefix")]
@@ -813,6 +866,12 @@ pub enum NodeConfig {
         /// Delay in milliseconds before launching `backup_upstreams` when `strategy == "hedged"`.
         #[serde(default = "default_hedge_delay_ms")]
         hedge_delay_ms: u64,
+        /// Optional list of global `egress_probes` IDs to fan out concurrently (multi-ISP ECS + merge).
+        #[serde(default)]
+        egress_probe_ids: Vec<String>,
+        /// When true, DNS queries sent for each probe also inherit that probe's DSCP/SO_MARK/bind settings.
+        #[serde(default)]
+        apply_probe_egress_binding: bool,
         #[serde(default = "default_agg_window_ms")]
         aggregate_window_ms: u64,
         #[serde(default = "default_max_merge_ips")]

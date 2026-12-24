@@ -173,6 +173,8 @@ export interface LocalDnsConfig {
   enable_arp_ndp: boolean;
   enable_mdns: boolean;
   enable_llmnr: boolean;
+  auto_track_clients?: boolean;
+  ptr_resolvers?: string[];
   ttl: number;
   block_private_ptr: boolean;
   block_unqualified: boolean;
@@ -290,8 +292,45 @@ export interface LogStoreConfig {
   enable_trace: boolean;
 }
 
+export interface EgressProbeConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  dscp?: number | null;
+  so_mark?: number | null;
+  bind_interface?: string | null;
+  bind_ip?: string | null;
+  bind_ip_v6?: string | null;
+  probe_urls_v4: string[];
+  probe_urls_v6: string[];
+  fallback_v4?: string | null;
+  fallback_v6?: string | null;
+  v4_prefix: number;
+  v6_prefix: number;
+  refresh_secs: number;
+}
+
+export interface EgressProbeStatus {
+  id: string;
+  name: string;
+  enabled: boolean;
+  dscp?: number | null;
+  so_mark?: number | null;
+  bind_interface?: string | null;
+  active_v4?: string | null;
+  active_v4_prefix?: number | null;
+  active_v6?: string | null;
+  active_v6_prefix?: number | null;
+  source: string;
+  updated_at_unix: number;
+  revision: number;
+  last_error_v4?: string | null;
+  last_error_v6?: string | null;
+}
+
 export interface ResourcesConfig {
   upstreams: UpstreamGroupConfig[];
+  egress_probes?: EgressProbeConfig[];
   domain_sets: DomainSetConfig[];
   ip_sets: IpSetConfig[];
   adblocks: AdBlockConfig[];
@@ -333,6 +372,7 @@ export interface QueryHealthConfig {
 export interface EcsTransformConfig {
   mode: string;
   preset?: string | null;
+  probe_id?: string | null;
   v4_mask: number;
   v6_mask: number;
   respect_privacy_zero: boolean;
@@ -358,6 +398,8 @@ export type NodeConfig =
       skip_cache_on_failover?: boolean;
       strategy: string;
       hedge_delay_ms?: number;
+      egress_probe_ids?: string[];
+      apply_probe_egress_binding?: boolean;
       aggregate_window_ms?: number;
       max_merge_ips?: number;
       health?: QueryHealthConfig;
@@ -556,10 +598,11 @@ export interface UpstreamServerMetrics {
   proxy?: string | null;
   bind_interface?: string | null;
   queries: number;
-  errors: number;
-  inflight: number;
-  ewma_rtt_ms: number;
-  in_backoff: boolean;
+  errors?: number;
+  inflight?: number;
+  ewma_rtt_ms?: number;
+  avg_latency_ms?: number;
+  in_backoff?: boolean;
 }
 
 export interface DynamicEcsState {
@@ -644,11 +687,11 @@ export interface AuthTsigKeyRow {
 
 export interface UpstreamGroupStatus {
   id: string;
-  name: string;
-  selection: string;
+  name?: string;
+  selection?: string;
   concurrent: number;
   upstreams: UpstreamServerMetrics[];
-  egress: DynamicEcsState[];
+  egress?: { id?: string; egress_epoch?: number; items?: DynamicEcsState[] } | DynamicEcsState[];
 }
 
 export interface SubscriptionStatus {
@@ -664,6 +707,7 @@ export interface SubscriptionStatus {
 
 export interface OverviewResources {
   upstreams: UpstreamGroupStatus[];
+  egress_probes?: EgressProbeStatus[];
   caches: Record<string, unknown>[];
   optimizers: Record<string, unknown>[];
   adblocks: Record<string, unknown>[];
@@ -747,7 +791,8 @@ export interface DeviceProfile {
   hostname: string;
   mac?: string | null;
   source: string;
-  updated_at_unix: number;
+  last_seen_unix?: number;
+  updated_at_unix?: number;
 }
 
 export interface DnsTestResponse {
@@ -901,7 +946,7 @@ export const api = {
       { method: 'POST', body: JSON.stringify({ mode }) },
     ),
   refreshUpstreamEgress: (id: string) =>
-    requestJson<{ ok: boolean; egress: DynamicEcsState[] }>(
+    requestJson<{ ok: boolean; egress: { items?: DynamicEcsState[] } | DynamicEcsState[] }>(
       `/api/resources/upstreams/${encodeURIComponent(id)}/egress`,
       { method: 'POST', body: JSON.stringify({ action: 'refresh' }) },
     ),
@@ -913,6 +958,16 @@ export const api = {
     requestJson<{ ok: boolean; state: DynamicEcsState }>(
       `/api/resources/upstreams/${encodeURIComponent(id)}/egress`,
       { method: 'POST', body: JSON.stringify({ server_id, ...payload }) },
+    ),
+  refreshEgressProbe: (id: string) =>
+    requestJson<{ ok: boolean; status: EgressProbeStatus }>(
+      `/api/resources/egress-probes/${encodeURIComponent(id)}/refresh`,
+      { method: 'POST' },
+    ),
+  overrideEgressProbe: (id: string, payload: { ipv4?: string; ipv6?: string }) =>
+    requestJson<{ ok: boolean; status: EgressProbeStatus }>(
+      `/api/resources/egress-probes/${encodeURIComponent(id)}/override`,
+      { method: 'POST', body: JSON.stringify(payload) },
     ),
   syncRuleset: (kind: 'domain_set' | 'ip_set' | 'adblock', id: string, url?: string) =>
     requestJson<{ ok: boolean; result: unknown }>(

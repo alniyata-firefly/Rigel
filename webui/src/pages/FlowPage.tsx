@@ -202,9 +202,15 @@ function summarizeNode(cfg: NodeConfig, config: RigelConfig): string {
             : cfg.strategy === 'hedged'
               ? '阶梯对冲'
               : '单组转发';
-      return backup && (cfg.health?.enabled || cfg.strategy === 'hedged')
-        ? `${st} · 主：${primary} / 备：${backup}`
-        : `${st} · ${primary}`;
+      const probeNames = (cfg.egress_probe_ids ?? [])
+        .map((id) => findName(config.resources.egress_probes ?? [], id))
+        .filter(Boolean)
+        .join('、');
+      const base =
+        backup && (cfg.health?.enabled || cfg.strategy === 'hedged')
+          ? `${st} · 主：${primary} / 备：${backup}`
+          : `${st} · ${primary}`;
+      return probeNames ? `${base} · 探针：${probeNames}` : base;
     }
     case 'optimize': {
       const name = findName(config.resources.optimizers, cfg.optimizer_id);
@@ -213,7 +219,14 @@ function summarizeNode(cfg: NodeConfig, config: RigelConfig): string {
     case 'transform': {
       const parts: string[] = [];
       if (cfg.ttl_min != null || cfg.ttl_max != null) parts.push('TTL 钳制');
-      if (cfg.ecs) parts.push('ECS 处理');
+      if (cfg.ecs) {
+        if (cfg.ecs.mode === 'probe' && cfg.ecs.probe_id) {
+          const pName = findName(config.resources.egress_probes ?? [], cfg.ecs.probe_id);
+          parts.push(`ECS 引用 ${pName || cfg.ecs.probe_id}`);
+        } else {
+          parts.push('ECS 处理');
+        }
+      }
       if (cfg.filter_rdata) parts.push('异常 IP 过滤');
       if (cfg.flatten_cname) parts.push('CNAME 压平');
       if (cfg.strip_svcb_params?.length) parts.push('移除 SVCB 参数');
@@ -625,6 +638,17 @@ function ConditionEditor({
     Array.isArray(v) ? v.map(String) : typeof v === 'string' && v ? [v] : [];
 
   const renderValueControl = () => {
+    if (expr.op === 'in_auth_zone' || expr.op === 'not_in_auth_zone') {
+      return (
+        <Input
+          size="small"
+          allowClear
+          placeholder="留空匹配全部权威区域，或填区域 ID / 主域名"
+          value={typeof expr.value === 'string' ? expr.value : ''}
+          onChange={(e) => onChange({ ...expr, value: e.target.value })}
+        />
+      );
+    }
     if (expr.op === 'in_adblock' || expr.op === 'not_in_adblock') {
       return (
         <Select
@@ -1934,6 +1958,91 @@ export default function FlowPage({
                   />
                 </div>
                 <div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>
+                    关联出口探针
+                  </div>
+                  <Select
+                    mode="multiple"
+                    allowClear
+                    style={{ width: '100%' }}
+                    placeholder="不关联探针"
+                    value={selectedNode.config.egress_probe_ids ?? []}
+                    onChange={(ids) =>
+                      patchSelectedNode((n) =>
+                        n.config.type === 'query'
+                          ? { ...n, config: { ...n.config, egress_probe_ids: ids } }
+                          : n,
+                      )
+                    }
+                    options={(draft.resources.egress_probes ?? []).map((p) => ({
+                      value: p.id,
+                      label: p.dscp != null ? `${p.name || p.id} (DSCP ${p.dscp})` : p.name || p.id,
+                    }))}
+                  />
+                </div>
+                {(selectedNode.config.egress_probe_ids?.length ?? 0) > 0 && (
+                  <div
+                    style={{
+                      padding: 10,
+                      borderRadius: 10,
+                      background: 'var(--surface-subtle)',
+                      border: '1px solid var(--line)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <span style={{ fontSize: 12.5 }}>查询包套用探针出口绑定</span>
+                      <Switch
+                        size="small"
+                        checked={Boolean(selectedNode.config.apply_probe_egress_binding)}
+                        onChange={(v) =>
+                          patchSelectedNode((n) =>
+                            n.config.type === 'query'
+                              ? { ...n, config: { ...n.config, apply_probe_egress_binding: v } }
+                              : n,
+                          )
+                        }
+                      />
+                    </div>
+                    {(selectedNode.config.egress_probe_ids?.length ?? 0) > 1 && (
+                      <Space wrap>
+                        <InputNumber
+                          size="small"
+                          min={0}
+                          max={2000}
+                          addonBefore="合并等待"
+                          addonAfter="ms"
+                          value={selectedNode.config.aggregate_window_ms ?? 80}
+                          onChange={(v) =>
+                            patchSelectedNode((n) =>
+                              n.config.type === 'query'
+                                ? { ...n, config: { ...n.config, aggregate_window_ms: v ?? 80 } }
+                                : n,
+                            )
+                          }
+                        />
+                        <InputNumber
+                          size="small"
+                          min={1}
+                          max={64}
+                          addonBefore="最多合并"
+                          addonAfter="IP"
+                          value={selectedNode.config.max_merge_ips ?? 16}
+                          onChange={(v) =>
+                            patchSelectedNode((n) =>
+                              n.config.type === 'query'
+                                ? { ...n, config: { ...n.config, max_merge_ips: v ?? 16 } }
+                                : n,
+                            )
+                          }
+                        />
+                      </Space>
+                    )}
+                  </div>
+                )}
+                <div>
                   <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>自定义路由标记</div>
                   <Input
                     value={selectedNode.config.route_label ?? ''}
@@ -2340,6 +2449,76 @@ export default function FlowPage({
                   />
                 </div>
                 <div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>ECS 子网注入</div>
+                  <Space direction="vertical" style={{ width: '100%' }} size={6}>
+                    <Select
+                      allowClear
+                      style={{ width: '100%' }}
+                      placeholder="不修改 ECS"
+                      value={selectedNode.config.ecs?.mode ?? undefined}
+                      onChange={(mode) =>
+                        patchSelectedNode((n) => {
+                          if (n.config.type !== 'transform') return n;
+                          if (!mode) return { ...n, config: { ...n.config, ecs: null } };
+                          return {
+                            ...n,
+                            config: {
+                              ...n.config,
+                              ecs: {
+                                v4_mask: 24,
+                                v6_mask: 56,
+                                respect_privacy_zero: true,
+                                allow_private_client: false,
+                                ...(n.config.ecs ?? {}),
+                                mode,
+                              },
+                            },
+                          };
+                        })
+                      }
+                      options={[
+                        { value: 'probe', label: '引用出口探针' },
+                        { value: 'preset', label: '静态预设子网' },
+                        { value: 'strip_and_preset', label: '清除原 ECS 并预设' },
+                        { value: 'client', label: '透传客户端网段' },
+                        { value: 'strip', label: '剥离 ECS 选项' },
+                      ]}
+                    />
+                    {selectedNode.config.ecs?.mode === 'probe' && (
+                      <Select
+                        style={{ width: '100%' }}
+                        placeholder="选择出口探针"
+                        value={selectedNode.config.ecs.probe_id ?? undefined}
+                        onChange={(pid) =>
+                          patchSelectedNode((n) =>
+                            n.config.type === 'transform' && n.config.ecs
+                              ? { ...n, config: { ...n.config, ecs: { ...n.config.ecs, probe_id: pid } } }
+                              : n,
+                          )
+                        }
+                        options={(draft.resources.egress_probes ?? []).map((p) => ({
+                          value: p.id,
+                          label: p.dscp != null ? `${p.name || p.id} (DSCP ${p.dscp})` : p.name || p.id,
+                        }))}
+                      />
+                    )}
+                    {(selectedNode.config.ecs?.mode === 'preset' ||
+                      selectedNode.config.ecs?.mode === 'strip_and_preset') && (
+                      <Input
+                        placeholder="例如 114.114.114.0/24"
+                        value={selectedNode.config.ecs.preset ?? ''}
+                        onChange={(e) =>
+                          patchSelectedNode((n) =>
+                            n.config.type === 'transform' && n.config.ecs
+                              ? { ...n, config: { ...n.config, ecs: { ...n.config.ecs, preset: e.target.value } } }
+                              : n,
+                          )
+                        }
+                      />
+                    )}
+                  </Space>
+                </div>
+                <div>
                   <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>
                     自动学习至域名集
                   </div>
@@ -2468,7 +2647,7 @@ export default function FlowPage({
                 {selectedNode.config.mode === 'auth_zone' && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <span style={{ fontSize: 12.5 }}>纯权威模式 (关闭递归 RA=0，未托管域返回 REFUSED)</span>
+                      <span style={{ fontSize: 12.5 }}>纯权威模式</span>
                       <Switch
                         size="small"
                         checked={Boolean(selectedNode.config.authoritative_only)}
@@ -2483,15 +2662,27 @@ export default function FlowPage({
                     </div>
                     <div>
                       <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>
-                        智能视图映射 (GeoDNS View 名称 → IP 集合，可选)
+                        智能视图映射
                       </div>
-                      {Object.entries(selectedNode.config.view_ip_sets ?? {}).map(([vName, setId]) => (
-                        <div key={vName} style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
+                      {Object.entries(selectedNode.config.view_ip_sets ?? {}).map(([vName, setId], vIdx) => (
+                        <div key={vIdx} style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
                           <Input
                             size="small"
                             style={{ width: 110 }}
-                            value={vName}
-                            disabled
+                            placeholder="视图名"
+                            defaultValue={vName}
+                            onBlur={(e) => {
+                              const nextKey = e.target.value.trim();
+                              if (!nextKey || nextKey === vName) return;
+                              patchSelectedNode((n) => {
+                                if (n.config.type !== 'respond') return n;
+                                const nextMap: Record<string, string> = {};
+                                for (const [k, val] of Object.entries(n.config.view_ip_sets ?? {})) {
+                                  nextMap[k === vName ? nextKey : k] = val;
+                                }
+                                return { ...n, config: { ...n.config, view_ip_sets: nextMap } };
+                              });
+                            }}
                           />
                           <Select
                             size="small"

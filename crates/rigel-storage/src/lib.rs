@@ -380,6 +380,15 @@ pub struct LogQueryFilter {
     pub only_blocked: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LanClientRow {
+    pub ip: String,
+    pub hostname: String,
+    pub mac: Option<String>,
+    pub source: String,
+    pub last_seen_unix: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LogQueryPage {
     pub source: String,
@@ -435,6 +444,10 @@ pub trait StateStore: Send + Sync {
     async fn list_tsig_keys(&self) -> Result<Vec<AuthTsigKeyRow>>;
     async fn upsert_tsig_key(&self, key: &AuthTsigKeyRow) -> Result<AuthTsigKeyRow>;
     async fn delete_tsig_key(&self, name: &str) -> Result<bool>;
+
+    // Persistent LAN client directory (auto-tracked, mDNS, LLMNR, PTR, ARP/NDP)
+    async fn load_lan_clients(&self) -> Result<Vec<LanClientRow>>;
+    async fn upsert_lan_clients(&self, clients: &[LanClientRow]) -> Result<()>;
 }
 
 #[async_trait]

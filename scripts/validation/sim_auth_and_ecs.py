@@ -293,9 +293,17 @@ class EchoUpstreamUdp:
             txid = struct.unpack("!H", data[:2])[0]
             q_bytes = encode_qname(qname) + struct.pack("!HH", qtype, qclass)
             if qtype == 1:
-                ans = encode_qname(qname) + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("198.51.100.77")
+                ecs_ip = parsed["ecs"][0] if parsed["ecs"] else ""
+                ans_ip = "198.51.100.11" if ecs_ip == "114.114.114.0" else (
+                    "198.51.100.22" if ecs_ip == "119.29.29.0" else "198.51.100.77"
+                )
+                ans = encode_qname(qname) + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton(ans_ip)
             else:
-                ans = encode_qname(qname) + struct.pack("!HHIH", 28, 1, 60, 16) + socket.inet_pton(socket.AF_INET6, "2001:db8::77")
+                ecs_ip = parsed["ecs"][0] if parsed["ecs"] else ""
+                ans_ip6 = "2001:db8::11" if ecs_ip.startswith("240e:") else (
+                    "2001:db8::22" if ecs_ip.startswith("2408:") else "2001:db8::77"
+                )
+                ans = encode_qname(qname) + struct.pack("!HHIH", 28, 1, 60, 16) + socket.inet_pton(socket.AF_INET6, ans_ip6)
             reply = struct.pack("!HHHHHH", txid, 0x8180, 1, 1, 0, 0) + q_bytes + ans
             self.sock.sendto(reply, peer)
 
@@ -424,6 +432,8 @@ def main():
         echo_up = EchoUpstreamUdp()
         http_v4, http_v4_port = start_ip_echo_http("114.114.114.45\n", ipv6=False)
         http_v6, http_v6_port = start_ip_echo_http("240e:390:1234:5600::88\n", ipv6=True)
+        http_cu4, http_cu4_port = start_ip_echo_http("119.29.29.45\n", ipv6=False)
+        http_cu6, http_cu6_port = start_ip_echo_http("2408:8207:2222:3300::99\n", ipv6=True)
 
         p_cfg = make_rigel_config(
             p_dns,
@@ -448,7 +458,20 @@ def main():
                             "ecs_v6_prefix": 56,
                         }
                     ],
-                }
+                },
+                {
+                    "id": "up_public",
+                    "name": "Single Public Upstream",
+                    "concurrent": 1,
+                    "selection": "prefer_positive",
+                    "servers": [
+                        {
+                            "id": "pub1",
+                            "addr": f"udp://127.0.0.1:{echo_up.port}",
+                            "timeout_secs": 2,
+                        }
+                    ],
+                },
             ],
             extra_wf_nodes=[
                 {"id": "entry", "label": "Entry", "config": {"type": "entry", "log_store_id": "logs"}},
@@ -462,7 +485,12 @@ def main():
                                 "id": "is_auth",
                                 "label": "AuthZone",
                                 "condition": {"logic": "rule", "field": "qname", "op": "in_auth_zone", "value": ""},
-                            }
+                            },
+                            {
+                                "id": "is_multi_isp",
+                                "label": "MultiISP",
+                                "condition": {"logic": "rule", "field": "qname", "op": "suffix", "value": "multi.example"},
+                            },
                         ],
                     },
                 },
@@ -477,6 +505,19 @@ def main():
                     },
                 },
                 {
+                    "id": "q_multi",
+                    "label": "QueryMultiProbe",
+                    "config": {
+                        "type": "query",
+                        "upstreams": [{"upstream_id": "up_public", "weight": 1}],
+                        "strategy": "single",
+                        "egress_probe_ids": ["probe_ct", "probe_cu"],
+                        "apply_probe_egress_binding": True,
+                        "aggregate_window_ms": 150,
+                        "max_merge_ips": 8,
+                    },
+                },
+                {
                     "id": "q_ecs",
                     "label": "QueryECS",
                     "config": {
@@ -488,9 +529,35 @@ def main():
                 {"id": "pass", "label": "Pass", "config": {"type": "respond", "mode": "passthrough"}},
             ],
         )
+        p_cfg["resources"]["egress_probes"] = [
+            {
+                "id": "probe_ct",
+                "name": "CT",
+                "enabled": True,
+                "dscp": 10,
+                "probe_urls_v4": [f"http://127.0.0.1:{http_v4_port}/ip4"],
+                "probe_urls_v6": [f"http://[::1]:{http_v6_port}/ip6"],
+                "v4_prefix": 24,
+                "v6_prefix": 56,
+                "refresh_secs": 300,
+            },
+            {
+                "id": "probe_cu",
+                "name": "CU",
+                "enabled": True,
+                "dscp": 12,
+                "probe_urls_v4": [f"http://127.0.0.1:{http_cu4_port}/ip4"],
+                "probe_urls_v6": [f"http://[::1]:{http_cu6_port}/ip6"],
+                "v4_prefix": 24,
+                "v6_prefix": 56,
+                "refresh_secs": 300,
+            },
+        ]
         p_cfg["workflows"][0]["edges"] = [
             {"id": "e1", "from_node": "entry", "from_port": "out", "to_node": "sw"},
             {"id": "e2", "from_node": "sw", "from_port": "is_auth", "to_node": "auth"},
+            {"id": "e5", "from_node": "sw", "from_port": "is_multi_isp", "to_node": "q_multi"},
+            {"id": "e6", "from_node": "q_multi", "from_port": "ok", "to_node": "pass"},
             {"id": "e3", "from_node": "sw", "from_port": "default", "to_node": "q_ecs"},
             {"id": "e4", "from_node": "q_ecs", "from_port": "ok", "to_node": "pass"},
         ]
@@ -711,9 +778,9 @@ def main():
         echo_up.captured.clear()
         echo_up.captured_dscp.clear()
         ra = parse_response(udp_query("127.0.0.1", p_dns, build_query("cdn.test.example", 1)))
-        assert [a["data"] for a in ra["answers"]] == ["198.51.100.77"], ra
+        assert [a["data"] for a in ra["answers"]] == ["198.51.100.11"], ra
         raaaa = parse_response(udp_query("::1", p_dns, build_query("cdn.test.example", 28)))
-        assert [a["data"] for a in raaaa["answers"]] == ["2001:db8::77"], raaaa
+        assert [a["data"] for a in raaaa["answers"]] == ["2001:db8::11"], raaaa
 
         by_qt = {qt: ecs for (_, qt, ecs) in echo_up.captured}
         assert by_qt.get(1) == ("114.114.114.0", 24, 0), f"A query missing IPv4 ECS: {echo_up.captured}"
@@ -723,7 +790,25 @@ def main():
         )
         print(f"[PASS] Dual-stack ECS probe + Wire DSCP=14 verified: A -> {by_qt[1]}, AAAA -> {by_qt[28]}")
 
-        print("\nALL 6 RIGEL v0.3.0 DUAL-STACK AUTHORITATIVE & ECS E2E TESTS PASSED!")
+        # ------------------------------------------------------------------
+        # 7. Flow Multi-ISP Egress Probe Fan-out & Merge on SINGLE Upstream + Per-Probe DSCP
+        # ------------------------------------------------------------------
+        ct_st = api_req(p_base, "POST", "/api/resources/egress-probes/probe_ct/refresh")["status"]
+        cu_st = api_req(p_base, "POST", "/api/resources/egress-probes/probe_cu/refresh")["status"]
+        assert ct_st["active_v4"] == "114.114.114.0" and cu_st["active_v4"] == "119.29.29.0", (ct_st, cu_st)
+
+        echo_up.captured.clear()
+        echo_up.captured_dscp.clear()
+        rm4 = parse_response(udp_query("127.0.0.1", p_dns, build_query("edge.multi.example", 1)))
+        rm6 = parse_response(udp_query("::1", p_dns, build_query("edge.multi.example", 28)))
+        ips4 = {a["data"] for a in rm4["answers"]}
+        ips6 = {a["data"] for a in rm6["answers"]}
+        assert ips4 == {"198.51.100.11", "198.51.100.22"}, f"expected merged CT+CU A records, got {ips4}"
+        assert ips6 == {"2001:db8::11", "2001:db8::22"}, f"expected merged CT+CU AAAA records, got {ips6}"
+        assert set(echo_up.captured_dscp) == {10, 12}, f"expected wire DSCPs {{10, 12}}, got {echo_up.captured_dscp}"
+        print(f"[PASS] Multi-ISP Flow probe fan-out + merge + per-probe DSCP {{10, 12}} verified: A={sorted(ips4)}, AAAA={sorted(ips6)}")
+
+        print("\nALL 7 RIGEL v0.3.0 DUAL-STACK AUTHORITATIVE, PROBE & DSCP E2E TESTS PASSED!")
     finally:
         for p in procs:
             try:
@@ -736,10 +821,9 @@ def main():
                     pass
         if echo_up:
             echo_up.close()
-        if http_v4:
-            http_v4.shutdown()
-        if http_v6:
-            http_v6.shutdown()
+        for srv in (http_v4, http_v6, locals().get("http_cu4"), locals().get("http_cu6")):
+            if srv:
+                srv.shutdown()
         shutil.rmtree(tmp, ignore_errors=True)
 
 

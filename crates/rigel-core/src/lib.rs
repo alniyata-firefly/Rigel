@@ -14,7 +14,8 @@ pub use condition::{CompiledPredicate, ResourceLookup, collect_condition_refs, p
 pub use config::{
     AdBlockConfig, AnyPolicy, ApiAuthConfig, ApiConfig, ApiTokenConfig, CONFIG_SCHEMA_VERSION,
     CacheConfig, ConditionExpr, DomainSetConfig, DomainSetKind, EcsTransformConfig,
-    FilterRdataTransformConfig, IpSetConfig, LeafCondition, ListenerConfig, LocalDnsConfig,
+    EgressProbeConfig, FilterRdataTransformConfig, IpSetConfig, LeafCondition, ListenerConfig,
+    LocalDnsConfig,
     LocalRrConfig, LogConfig, LogStoreConfig, NodeConfig, NodePosition, OptimizerConfig,
     QueryHealthConfig, RateLimitConfig, RateLimitMode, RemoteLogReaderConfig,
     RemoteLogTargetConfig, ResourcesConfig,

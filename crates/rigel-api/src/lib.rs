@@ -172,6 +172,15 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
             "/resources/upstreams/{id}/egress",
             get(upstream_egress_get).post(upstream_egress_post),
         )
+        .route("/resources/egress-probes", get(egress_probes_list))
+        .route(
+            "/resources/egress-probes/{id}/refresh",
+            post(egress_probe_refresh),
+        )
+        .route(
+            "/resources/egress-probes/{id}/override",
+            post(egress_probe_override),
+        )
         .route(
             "/workflows/{wf}/nodes/{node}/failover",
             post(workflow_node_failover),
@@ -1409,6 +1418,62 @@ async fn upstream_egress_post(
     };
     match res {
         Ok(st) => Json(serde_json::json!({ "ok": true, "state": st })).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn egress_probes_list(State(state): State<Arc<ApiState>>) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    let mut items: Vec<_> = engine
+        .resources
+        .egress_probes
+        .values()
+        .map(|p| p.status_json())
+        .collect();
+    items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    Json(serde_json::json!({ "items": items })).into_response()
+}
+
+async fn egress_probe_refresh(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    let Some(probe) = engine.resources.egress_probes.get(&id).cloned() else {
+        return json_err(StatusCode::NOT_FOUND, format!("egress_probe '{id}' not found"));
+    };
+    let status = probe.trigger_refresh().await;
+    Json(serde_json::json!({ "ok": true, "status": status })).into_response()
+}
+
+#[derive(Deserialize)]
+struct EgressProbeOverrideBody {
+    #[serde(default)]
+    ipv4: Option<String>,
+    #[serde(default)]
+    ipv6: Option<String>,
+}
+
+async fn egress_probe_override(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<EgressProbeOverrideBody>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    let Some(probe) = engine.resources.egress_probes.get(&id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("egress_probe '{id}' not found"));
+    };
+    match probe.set_override(body.ipv4.as_deref(), body.ipv6.as_deref()) {
+        Ok(status) => Json(serde_json::json!({ "ok": true, "status": status })).into_response(),
         Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }

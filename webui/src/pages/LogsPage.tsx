@@ -3,8 +3,6 @@ import {
   Button,
   Drawer,
   Input,
-  InputNumber,
-  Modal,
   Select,
   Space,
   Switch,
@@ -14,60 +12,28 @@ import {
   message,
 } from 'antd';
 import {
-  Database,
   Pause,
   Play,
-  Plus,
   RefreshCw,
   Route,
-  Save,
   ScrollText,
-  Send,
-  Settings2,
   Terminal,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import type {
-  LogStoreConfig,
   OverviewResponse,
   QueryRecord,
-  RemoteLogTargetConfig,
   RigelConfig,
   RuntimeLogEntry,
 } from '../lib/api';
 import type { HighlightTraceState } from '../App';
-import { formatCount, formatLatency } from '../lib/units';
+import { formatLatency } from '../lib/units';
 
 interface Props {
   config: RigelConfig | null;
   overview: OverviewResponse | null;
-  onSaveConfig: (next: RigelConfig, reload?: boolean) => Promise<boolean>;
   onInspectTrace: (trace: HighlightTraceState) => void;
 }
-
-const REMOTE_KIND_OPTIONS = [
-  { value: 'syslog_udp', label: 'Syslog UDP (RFC 5424 / 3164)' },
-  { value: 'syslog_tcp', label: 'Syslog TCP' },
-  { value: 'syslog_tls', label: 'Syslog TLS (RFC 5425)' },
-  { value: 'victorialogs', label: 'VictoriaLogs (Gzip 批量)' },
-  { value: 'http_json', label: 'HTTP / Webhook 批量 JSON' },
-  { value: 'jsonl_file', label: 'JSONL 本地文件输出' },
-];
-
-const REMOTE_KIND_LABELS: Record<string, string> = {
-  syslog_udp: 'Syslog UDP',
-  syslog_tcp: 'Syslog TCP',
-  syslog_tls: 'Syslog TLS',
-  victorialogs: 'VictoriaLogs',
-  http_json: 'HTTP 批量 JSON',
-  jsonl_file: 'JSONL 文件',
-};
-
-const SYSLOG_FORMAT_OPTIONS = [
-  { value: 'rfc5424', label: 'RFC 5424' },
-  { value: 'rfc3164', label: 'RFC 3164' },
-  { value: 'json', label: 'JSON' },
-];
 
 const PORT_LABELS: Record<string, string> = {
   out: '下一步',
@@ -82,7 +48,7 @@ const PORT_LABELS: Record<string, string> = {
   end: '结束',
 };
 
-export default function LogsPage({ config, onSaveConfig, onInspectTrace }: Props) {
+export default function LogsPage({ config, onInspectTrace }: Props) {
   const [tab, setTab] = useState('queries');
   const [storeId, setStoreId] = useState<string>('');
   const [sourceMode, setSourceMode] = useState<'memory' | 'sqlite'>('memory');
@@ -103,26 +69,14 @@ export default function LogsPage({ config, onSaveConfig, onInspectTrace }: Props
   const [runtimeLogs, setRuntimeLogs] = useState<RuntimeLogEntry[]>([]);
   const [levelFilter, setLevelFilter] = useState<string>('ALL');
 
-  // Local query log settings draft (always enabled, cannot disable/delete)
-  const [localDraft, setLocalDraft] = useState<LogStoreConfig | null>(null);
-  const [remoteModal, setRemoteModal] = useState<{
-    open: boolean;
-    editing: RemoteLogTargetConfig | null;
-  }>({ open: false, editing: null });
-
   const esRef = useRef<EventSource | null>(null);
-
-  const primaryStore = config?.resources.log_stores[0] ?? null;
 
   useEffect(() => {
     const stores = config?.resources.log_stores ?? [];
     if (stores.length > 0 && (!storeId || !stores.some((s) => s.id === storeId))) {
       setStoreId(stores[0].id);
     }
-    if (primaryStore) {
-      setLocalDraft(structuredClone(primaryStore));
-    }
-  }, [config, storeId, primaryStore]);
+  }, [config, storeId]);
 
   const fetchRecords = useCallback(
     async (cursor?: number) => {
@@ -197,28 +151,6 @@ export default function LogsPage({ config, onSaveConfig, onInspectTrace }: Props
     return () => es.close();
   }, [tab, loadRuntimeLogs]);
 
-  const savePrimaryLogStore = async (mutator: (ls: LogStoreConfig) => void) => {
-    if (!config) return false;
-    const next = structuredClone(config);
-    if (next.resources.log_stores.length === 0) {
-      next.resources.log_stores.push({
-        id: 'log_main',
-        name: '本地查询日志',
-        storage: 'sqlite',
-        ring_size: 2000,
-        sqlite_path: 'data/queries.db',
-        retention_days: 30,
-        restore_stats_on_start: true,
-        enable_trace: true,
-        remote_targets: [],
-      });
-    }
-    const target = next.resources.log_stores[0];
-    target.storage = 'sqlite';
-    mutator(target);
-    return onSaveConfig(next, true);
-  };
-
   const resolveListenerLabel = (listenerId: string) => {
     const ls = config?.listeners.find((l) => l.id === listenerId);
     return ls ? `${ls.protocol.toUpperCase()} ${ls.listen}` : listenerId;
@@ -241,8 +173,6 @@ export default function LogsPage({ config, onSaveConfig, onInspectTrace }: Props
     levelFilter === 'ALL'
       ? runtimeLogs
       : runtimeLogs.filter((l) => l.level.toUpperCase() === levelFilter);
-
-  const remoteTargets = localDraft?.remote_targets ?? [];
 
   return (
     <div className="section-card">
@@ -500,247 +430,6 @@ export default function LogsPage({ config, onSaveConfig, onInspectTrace }: Props
               </>
             ),
           },
-          {
-            key: 'settings',
-            label: (
-              <Space size={6}>
-                <Settings2 size={14} strokeWidth={1.75} />
-                <span>日志设置</span>
-              </Space>
-            ),
-            children: localDraft && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 22 }}>
-                {/* Always-on local SQLite + ring buffer */}
-                <div
-                  style={{
-                    padding: 16,
-                    borderRadius: 14,
-                    background: 'var(--surface-subtle)',
-                    border: '1px solid var(--card-border)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 14,
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <div className="section-title">
-                      <Database size={16} strokeWidth={1.75} />
-                      <span>本地查询日志</span>
-                    </div>
-                    <Tag color="green">运行中</Tag>
-                  </div>
-
-                  <Input
-                    style={{ maxWidth: 560 }}
-                    addonBefore="数据库存储路径"
-                    placeholder="data/queries.db 或 /var/lib/rigel/queries.db"
-                    value={localDraft.sqlite_path ?? 'data/queries.db'}
-                    onChange={(e) =>
-                      setLocalDraft({ ...localDraft, sqlite_path: e.target.value })
-                    }
-                  />
-
-                  <Space wrap size={12}>
-                    <InputNumber
-                      addonBefore="实时缓冲"
-                      addonAfter="条"
-                      min={100}
-                      max={50000}
-                      value={localDraft.ring_size}
-                      onChange={(v) => setLocalDraft({ ...localDraft, ring_size: v ?? 2000 })}
-                    />
-                    <InputNumber
-                      addonBefore="历史保留"
-                      addonAfter="天"
-                      min={1}
-                      max={3650}
-                      value={localDraft.retention_days}
-                      onChange={(v) => setLocalDraft({ ...localDraft, retention_days: v ?? 30 })}
-                    />
-                  </Space>
-
-                  <Space wrap size={20}>
-                    <Space>
-                      <Switch
-                        size="small"
-                        checked={localDraft.restore_stats_on_start}
-                        onChange={(v) =>
-                          setLocalDraft({ ...localDraft, restore_stats_on_start: v })
-                        }
-                      />
-                      <span>启动时恢复近 24 小时统计与趋势图</span>
-                    </Space>
-                    <Space>
-                      <Switch
-                        size="small"
-                        checked={localDraft.enable_trace}
-                        onChange={(v) => setLocalDraft({ ...localDraft, enable_trace: v })}
-                      />
-                      <span>记录路由轨迹</span>
-                    </Space>
-                    <Select
-                      style={{ width: 170 }}
-                      value={localDraft.trace_persist_mode ?? 'errors_or_slow'}
-                      onChange={(v) =>
-                        setLocalDraft({ ...localDraft, trace_persist_mode: v })
-                      }
-                      options={[
-                        { value: 'errors_or_slow', label: '轨迹落盘：异常与慢查' },
-                        { value: 'all', label: '轨迹落盘：全部记录' },
-                        { value: 'none', label: '轨迹落盘：仅内存' },
-                      ]}
-                    />
-                  </Space>
-
-                  <div>
-                    <Button
-                      className="rigel-btn rigel-btn-primary"
-                      icon={<Save size={14} strokeWidth={1.75} />}
-                      onClick={() => {
-                        const path = (localDraft.sqlite_path ?? '').trim();
-                        if (!path) {
-                          message.error('本地日志数据库存储路径不能为空');
-                          return;
-                        }
-                        savePrimaryLogStore((ls) => {
-                          ls.sqlite_path = path;
-                          ls.ring_size = localDraft.ring_size;
-                          ls.retention_days = localDraft.retention_days;
-                          ls.restore_stats_on_start = localDraft.restore_stats_on_start;
-                          ls.enable_trace = localDraft.enable_trace;
-                          ls.trace_persist_mode =
-                            localDraft.trace_persist_mode ?? 'errors_or_slow';
-                        });
-                      }}
-                    >
-                      保存本地日志设置
-                    </Button>
-                  </div>
-                </div>
-
-                {/* Multi-target remote forwarding */}
-                <div>
-                  <div className="section-header">
-                    <div className="section-title">
-                      <Send size={16} strokeWidth={1.75} />
-                      <span>远程日志转发</span>
-                    </div>
-                    <Button
-                      size="small"
-                      className="rigel-btn rigel-btn-primary"
-                      icon={<Plus size={13} strokeWidth={1.75} />}
-                      onClick={() =>
-                        setRemoteModal({
-                          open: true,
-                          editing: {
-                            id: `rem_${Date.now().toString(36)}`,
-                            name: 'Syslog 日志服务器',
-                            enabled: true,
-                            kind: 'syslog_udp',
-                            endpoint: '192.0.2.10:514',
-                            format: 'rfc5424',
-                            facility: 16,
-                            app_name: 'rigel',
-                            octet_counting: false,
-                            token: null,
-                            headers: {},
-                            batch_size: 100,
-                            flush_ms: 2000,
-                          },
-                        })
-                      }
-                    >
-                      新增远程转发目标
-                    </Button>
-                  </div>
-
-                  <Table
-                    size="small"
-                    rowKey="id"
-                    pagination={false}
-                    dataSource={remoteTargets}
-                    locale={{ emptyText: '暂未配置远程日志转发目标' }}
-                    columns={[
-                      {
-                        title: '启用',
-                        width: 72,
-                        render: (_, r) => (
-                          <Switch
-                            size="small"
-                            checked={r.enabled}
-                            onChange={(v) =>
-                              savePrimaryLogStore((ls) => {
-                                ls.remote_targets = (ls.remote_targets ?? []).map((t) =>
-                                  t.id === r.id ? { ...t, enabled: v } : t,
-                                );
-                              })
-                            }
-                          />
-                        ),
-                      },
-                      {
-                        title: '名称',
-                        render: (_, r) => <span style={{ fontWeight: 600 }}>{r.name || '远程目标'}</span>,
-                      },
-                      {
-                        title: '协议',
-                        width: 145,
-                        render: (_, r) => (
-                          <Tag color="blue">{REMOTE_KIND_LABELS[r.kind] ?? r.kind}</Tag>
-                        ),
-                      },
-                      {
-                        title: '目标地址 / 格式',
-                        render: (_, r) => (
-                          <Space size={6}>
-                            <span className="mono">{r.endpoint}</span>
-                            {r.kind.startsWith('syslog') && (
-                              <Tag>{r.format.toUpperCase()}</Tag>
-                            )}
-                            {(r.kind === 'http_json' || r.kind === 'victorialogs') && (
-                              <span className="numeric" style={{ fontSize: 12, color: 'var(--faint)' }}>
-                                每批 {formatCount(r.batch_size ?? 100)} 条
-                              </span>
-                            )}
-                          </Space>
-                        ),
-                      },
-                      {
-                        title: '操作',
-                        width: 150,
-                        render: (_, r) => (
-                          <Space size={6}>
-                            <Button
-                              size="small"
-                              className="rigel-btn"
-                              onClick={() =>
-                                setRemoteModal({ open: true, editing: structuredClone(r) })
-                              }
-                            >
-                              编辑
-                            </Button>
-                            <Button
-                              size="small"
-                              className="rigel-btn rigel-btn-danger"
-                              onClick={() =>
-                                savePrimaryLogStore((ls) => {
-                                  ls.remote_targets = (ls.remote_targets ?? []).filter(
-                                    (t) => t.id !== r.id,
-                                  );
-                                })
-                              }
-                            >
-                              删除
-                            </Button>
-                          </Space>
-                        ),
-                      },
-                    ]}
-                  />
-                </div>
-              </div>
-            ),
-          },
         ]}
       />
 
@@ -824,187 +513,6 @@ export default function LogsPage({ config, onSaveConfig, onInspectTrace }: Props
           </div>
         )}
       </Drawer>
-
-      {/* Remote Forwarding Target Edit Modal */}
-      <Modal
-        title="配置远程日志转发目标"
-        width={560}
-        open={remoteModal.open}
-        onCancel={() => setRemoteModal({ open: false, editing: null })}
-        onOk={async () => {
-          const ed = remoteModal.editing;
-          if (!ed || !ed.name.trim() || !ed.endpoint.trim()) {
-            message.error('请填写名称与目标地址');
-            return;
-          }
-          const ok = await savePrimaryLogStore((ls) => {
-            const list = [...(ls.remote_targets ?? [])];
-            const idx = list.findIndex((t) => t.id === ed.id);
-            if (idx >= 0) list[idx] = ed;
-            else list.push(ed);
-            ls.remote_targets = list;
-          });
-          if (ok) setRemoteModal({ open: false, editing: null });
-        }}
-        okText="保存并热重载"
-      >
-        {remoteModal.editing && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <Space wrap style={{ width: '100%' }}>
-              <Input
-                style={{ width: 220 }}
-                addonBefore="名称"
-                value={remoteModal.editing.name}
-                onChange={(e) =>
-                  setRemoteModal({
-                    open: true,
-                    editing: { ...remoteModal.editing!, name: e.target.value },
-                  })
-                }
-              />
-              <Select
-                style={{ width: 240 }}
-                value={remoteModal.editing.kind}
-                onChange={(v) =>
-                  setRemoteModal({
-                    open: true,
-                    editing: { ...remoteModal.editing!, kind: v },
-                  })
-                }
-                options={REMOTE_KIND_OPTIONS}
-              />
-            </Space>
-
-            <Input
-              addonBefore={
-                remoteModal.editing.kind === 'jsonl_file'
-                  ? '文件路径'
-                  : remoteModal.editing.kind === 'http_json' ||
-                      remoteModal.editing.kind === 'victorialogs'
-                    ? '接口地址'
-                    : '服务器地址'
-              }
-              placeholder={
-                remoteModal.editing.kind === 'jsonl_file'
-                  ? '/var/log/rigel/queries.jsonl'
-                  : remoteModal.editing.kind === 'victorialogs'
-                    ? 'http://192.0.2.20:9428'
-                    : remoteModal.editing.kind === 'http_json'
-                      ? 'https://collector.example.com/ingest'
-                      : '192.0.2.10:514 或 [2001:db8::10]:514'
-              }
-              value={remoteModal.editing.endpoint}
-              onChange={(e) =>
-                setRemoteModal({
-                  open: true,
-                  editing: { ...remoteModal.editing!, endpoint: e.target.value },
-                })
-              }
-            />
-
-            {remoteModal.editing.kind.startsWith('syslog') && (
-              <>
-                <Space wrap>
-                  <Select
-                    style={{ width: 215 }}
-                    value={remoteModal.editing.format}
-                    onChange={(v) =>
-                      setRemoteModal({
-                        open: true,
-                        editing: { ...remoteModal.editing!, format: v },
-                      })
-                    }
-                    options={SYSLOG_FORMAT_OPTIONS}
-                  />
-                  <InputNumber
-                    addonBefore="Facility"
-                    min={0}
-                    max={23}
-                    value={remoteModal.editing.facility}
-                    onChange={(v) =>
-                      setRemoteModal({
-                        open: true,
-                        editing: { ...remoteModal.editing!, facility: v ?? 16 },
-                      })
-                    }
-                  />
-                  <Input
-                    style={{ width: 150 }}
-                    addonBefore="应用名"
-                    value={remoteModal.editing.app_name}
-                    onChange={(e) =>
-                      setRemoteModal({
-                        open: true,
-                        editing: { ...remoteModal.editing!, app_name: e.target.value },
-                      })
-                    }
-                  />
-                </Space>
-                {(remoteModal.editing.kind === 'syslog_tcp' ||
-                  remoteModal.editing.kind === 'syslog_tls') && (
-                  <Space>
-                    <Switch
-                      size="small"
-                      checked={remoteModal.editing.octet_counting}
-                      onChange={(v) =>
-                        setRemoteModal({
-                          open: true,
-                          editing: { ...remoteModal.editing!, octet_counting: v },
-                        })
-                      }
-                    />
-                    <span>RFC 6587 长度前缀分帧</span>
-                  </Space>
-                )}
-              </>
-            )}
-
-            {(remoteModal.editing.kind === 'http_json' ||
-              remoteModal.editing.kind === 'victorialogs') && (
-              <>
-                <Input.Password
-                  addonBefore="Bearer Token"
-                  placeholder="可选认证令牌"
-                  value={remoteModal.editing.token ?? ''}
-                  onChange={(e) =>
-                    setRemoteModal({
-                      open: true,
-                      editing: { ...remoteModal.editing!, token: e.target.value || null },
-                    })
-                  }
-                />
-                <Space>
-                  <InputNumber
-                    addonBefore="批量条数"
-                    min={1}
-                    max={2000}
-                    value={remoteModal.editing.batch_size ?? 100}
-                    onChange={(v) =>
-                      setRemoteModal({
-                        open: true,
-                        editing: { ...remoteModal.editing!, batch_size: v ?? 100 },
-                      })
-                    }
-                  />
-                  <InputNumber
-                    addonBefore="刷新周期"
-                    addonAfter="ms"
-                    min={200}
-                    max={60000}
-                    value={remoteModal.editing.flush_ms ?? 2000}
-                    onChange={(v) =>
-                      setRemoteModal({
-                        open: true,
-                        editing: { ...remoteModal.editing!, flush_ms: v ?? 2000 },
-                      })
-                    }
-                  />
-                </Space>
-              </>
-            )}
-          </div>
-        )}
-      </Modal>
     </div>
   );
 }

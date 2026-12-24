@@ -17,10 +17,10 @@ import {
 import {
   Database,
   Gauge,
-  Globe,
   PauseCircle,
   PlayCircle,
   Plus,
+  Radio,
   RefreshCw,
   Search,
   Server,
@@ -32,11 +32,11 @@ import type {
   AdBlockConfig,
   CacheConfig,
   CacheEntryView,
-  DeviceProfile,
   DomainSetConfig,
+  EgressProbeConfig,
+  EgressProbeStatus,
   IpProbeView,
   IpSetConfig,
-  LocalDnsConfig,
   OptimizerConfig,
   OverviewResponse,
   RateLimitConfig,
@@ -55,7 +55,6 @@ interface Props {
   onRefresh: () => Promise<void>;
 }
 
-const RR_TYPES = ['A', 'AAAA', 'CNAME', 'TXT', 'PTR', 'MX', 'SRV', 'CAA', 'HTTPS', 'SVCB'];
 const SUB_FORMAT_OPTIONS = [
   { value: 'auto', label: '自动识别' },
   { value: 'text', label: '纯文本列表' },
@@ -91,15 +90,6 @@ const DUALSTACK_LABELS: Record<string, string> = {
   block_aaaa: '屏蔽 IPv6 (AAAA)',
 };
 
-const DEVICE_SOURCE_LABELS: Record<string, string> = {
-  static: '静态映射',
-  hosts: 'Hosts 文件',
-  dhcp: 'DHCP 租约',
-  arp: 'ARP/NDP',
-  mdns: 'mDNS',
-  llmnr: 'LLMNR',
-};
-
 function cloneCfg(cfg: RigelConfig): RigelConfig {
   return structuredClone(cfg);
 }
@@ -117,6 +107,10 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
     open: false,
     editing: null,
   });
+  const [probeModal, setProbeModal] = useState<{
+    open: boolean;
+    editing: EgressProbeConfig | null;
+  }>({ open: false, editing: null });
   const [dsModal, setDsModal] = useState<{ open: boolean; editing: DomainSetConfig | null }>({
     open: false,
     editing: null,
@@ -133,15 +127,6 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
   const [testInput, setTestInput] = useState('');
   const [testResult, setTestResult] = useState<string | null>(null);
 
-  const [localModal, setLocalModal] = useState<{ open: boolean; editing: LocalDnsConfig | null }>({
-    open: false,
-    editing: null,
-  });
-  const [devicesDrawer, setDevicesDrawer] = useState<{
-    open: boolean;
-    title: string;
-    items: DeviceProfile[];
-  }>({ open: false, title: '', items: [] });
   const [historyDrawer, setHistoryDrawer] = useState<{
     open: boolean;
     id: string;
@@ -203,6 +188,9 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
 
   const upStatusMap = new Map<string, UpstreamGroupStatus>();
   for (const g of overview?.resources.upstreams ?? []) upStatusMap.set(g.id, g);
+  const probeStatusMap = new Map<string, EgressProbeStatus>();
+  for (const p of overview?.resources.egress_probes ?? []) probeStatusMap.set(p.id, p);
+  const egressProbes = config.resources.egress_probes ?? [];
 
   const openNewUpstream = () =>
     setUpModal({
@@ -445,10 +433,13 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                       title: '服务器节点',
                       render: (_, r) => {
                         const st = upStatusMap.get(r.id);
+                        const egressList = Array.isArray(st?.egress)
+                          ? st.egress
+                          : (st?.egress?.items ?? []);
                         return (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
                             {r.servers.map((s) => {
-                              const eg = st?.egress.find((e) => e.server_id === s.id);
+                              const eg = egressList.find((e) => e.server_id === s.id);
                               const hasDynEcs =
                                 Boolean(s.ecs_probe_url) ||
                                 Boolean(s.ecs_probe_urls_v4?.length) ||
@@ -496,10 +487,10 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                         if (!st) return '—';
                         return (
                           <div className="numeric" style={{ fontSize: 12 }}>
-                            {st.upstreams.map((u, i) => (
+                            {(st.upstreams ?? []).map((u, i) => (
                               <div key={u.id}>
                                 {st.upstreams.length > 1 ? `${i + 1}. ` : ''}
-                                {formatLatency(u.ewma_rtt_ms)}
+                                {formatLatency(u.avg_latency_ms ?? u.ewma_rtt_ms ?? 0)}
                               </div>
                             ))}
                           </div>
@@ -539,6 +530,190 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                                 onOk: () =>
                                   saveResources((res) => {
                                     res.upstreams = res.upstreams.filter((x) => x.id !== r.id);
+                                  }),
+                              })
+                            }
+                          >
+                            删除
+                          </Button>
+                        </Space>
+                      ),
+                    },
+                  ]}
+                />
+              </>
+            ),
+          },
+          {
+            key: 'egress_probes',
+            label: (
+              <Space size={6}>
+                <Radio size={14} strokeWidth={1.75} />
+                <span>出口探针 ({egressProbes.length})</span>
+              </Space>
+            ),
+            children: (
+              <>
+                <div className="section-header">
+                  <div className="section-title">双栈出口线路探针</div>
+                  <Button
+                    className="rigel-btn rigel-btn-primary"
+                    icon={<Plus size={14} strokeWidth={1.75} />}
+                    onClick={() =>
+                      setProbeModal({
+                        open: true,
+                        editing: {
+                          id: `probe_${Date.now().toString(36)}`,
+                          name: '新线路出口探针',
+                          enabled: true,
+                          dscp: 10,
+                          so_mark: null,
+                          bind_interface: null,
+                          bind_ip: null,
+                          bind_ip_v6: null,
+                          probe_urls_v4: ['https://4.ipw.cn'],
+                          probe_urls_v6: ['https://6.ipw.cn'],
+                          fallback_v4: null,
+                          fallback_v6: null,
+                          v4_prefix: 24,
+                          v6_prefix: 56,
+                          refresh_secs: 600,
+                        },
+                      })
+                    }
+                  >
+                    新增出口探针
+                  </Button>
+                </div>
+                <Table
+                  size="small"
+                  rowKey="id"
+                  pagination={false}
+                  dataSource={egressProbes}
+                  columns={[
+                    {
+                      title: '启用',
+                      width: 64,
+                      render: (_, r) => (
+                        <Switch
+                          size="small"
+                          checked={r.enabled}
+                          onChange={(v) =>
+                            saveResources((res) => {
+                              res.egress_probes = (res.egress_probes ?? []).map((x) =>
+                                x.id === r.id ? { ...x, enabled: v } : x,
+                              );
+                            })
+                          }
+                        />
+                      ),
+                    },
+                    {
+                      title: '线路名称',
+                      render: (_, r) => <span style={{ fontWeight: 600 }}>{r.name || r.id}</span>,
+                    },
+                    {
+                      title: '出口标记与绑定',
+                      render: (_, r) => (
+                        <Space size={4} wrap>
+                          {r.dscp != null && <Tag color="purple">DSCP {r.dscp}</Tag>}
+                          {r.so_mark != null && <Tag>MARK {r.so_mark}</Tag>}
+                          {r.bind_interface && <Tag>{r.bind_interface}</Tag>}
+                          {r.bind_ip && <Tag className="mono">{r.bind_ip}</Tag>}
+                          {r.bind_ip_v6 && <Tag className="mono">{r.bind_ip_v6}</Tag>}
+                          {r.dscp == null &&
+                            r.so_mark == null &&
+                            !r.bind_interface &&
+                            !r.bind_ip &&
+                            !r.bind_ip_v6 && (
+                              <span style={{ fontSize: 12, color: 'var(--faint)' }}>默认路由</span>
+                            )}
+                        </Space>
+                      ),
+                    },
+                    {
+                      title: '当前双栈 ECS 前缀',
+                      render: (_, r) => {
+                        const st = probeStatusMap.get(r.id);
+                        return (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                            <Space size={4} wrap>
+                              {st?.active_v4 ? (
+                                <Tag color="geekblue" className="mono">
+                                  v4: {st.active_v4}/{st.active_v4_prefix ?? r.v4_prefix}
+                                </Tag>
+                              ) : (
+                                <Tag>v4 未就绪</Tag>
+                              )}
+                              {st?.active_v6 ? (
+                                <Tag color="cyan" className="mono">
+                                  v6: {st.active_v6}/{st.active_v6_prefix ?? r.v6_prefix}
+                                </Tag>
+                              ) : (
+                                <Tag>v6 未就绪</Tag>
+                              )}
+                            </Space>
+                            {(st?.last_error_v4 || st?.last_error_v6) && (
+                              <div style={{ fontSize: 11.5, color: 'var(--danger)' }}>
+                                {st.last_error_v4 ? `v4: ${st.last_error_v4}` : ''}
+                                {st.last_error_v4 && st.last_error_v6 ? ' · ' : ''}
+                                {st.last_error_v6 ? `v6: ${st.last_error_v6}` : ''}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      },
+                    },
+                    {
+                      title: '刷新周期',
+                      width: 110,
+                      render: (_, r) => (
+                        <span className="numeric">{formatDuration(r.refresh_secs)}</span>
+                      ),
+                    },
+                    {
+                      title: '操作',
+                      width: 220,
+                      render: (_, r) => (
+                        <Space size={6}>
+                          <Button
+                            size="small"
+                            className="rigel-btn"
+                            onClick={() =>
+                              setProbeModal({ open: true, editing: structuredClone(r) })
+                            }
+                          >
+                            编辑
+                          </Button>
+                          <Button
+                            size="small"
+                            className="rigel-btn"
+                            onClick={async () => {
+                              try {
+                                await api.refreshEgressProbe(r.id);
+                                message.success('已触发双栈出口探测');
+                                await onRefresh();
+                              } catch (err) {
+                                message.error(
+                                  err instanceof Error ? err.message : '触发探测失败',
+                                );
+                              }
+                            }}
+                          >
+                            立即探测
+                          </Button>
+                          <Button
+                            size="small"
+                            className="rigel-btn rigel-btn-danger"
+                            onClick={() =>
+                              Modal.confirm({
+                                title: `删除出口探针「${r.name || r.id}」`,
+                                content: '若流程编排中仍有节点引用该探针，保存将被静态校验拦截。',
+                                onOk: () =>
+                                  saveResources((res) => {
+                                    res.egress_probes = (res.egress_probes ?? []).filter(
+                                      (x) => x.id !== r.id,
+                                    );
                                   }),
                               })
                             }
@@ -1076,138 +1251,6 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   )}
                 </div>
               </div>
-            ),
-          },
-          {
-            key: 'local_dns',
-            label: (
-              <Space size={6}>
-                <Globe size={14} strokeWidth={1.75} />
-                <span>本地解析 ({config.resources.local_dns.length})</span>
-              </Space>
-            ),
-            children: (
-              <>
-                <div className="section-header">
-                  <div className="section-title">局域网解析与设备发现</div>
-                  <Button
-                    className="rigel-btn rigel-btn-primary"
-                    icon={<Plus size={14} strokeWidth={1.75} />}
-                    onClick={() =>
-                      setLocalModal({
-                        open: true,
-                        editing: {
-                          id: `lan_${Date.now().toString(36)}`,
-                          name: '局域网本地解析',
-                          domain_suffix: 'lan',
-                          records: [],
-                          hosts_files: [],
-                          dhcp_leases_files: [],
-                          static_devices: {},
-                          enable_arp_ndp: true,
-                          enable_mdns: false,
-                          enable_llmnr: false,
-                          ttl: 60,
-                          block_private_ptr: true,
-                          block_unqualified: true,
-                        },
-                      })
-                    }
-                  >
-                    新增本地解析
-                  </Button>
-                </div>
-                <Table
-                  size="small"
-                  rowKey="id"
-                  pagination={false}
-                  dataSource={config.resources.local_dns}
-                  columns={[
-                    {
-                      title: 'RFC 6303 防护',
-                      width: 120,
-                      render: (_, r) => (
-                        <Switch
-                          size="small"
-                          checked={r.block_private_ptr}
-                          onChange={(v) =>
-                            saveResources((res) => {
-                              const t = res.local_dns.find((x) => x.id === r.id);
-                              if (t) t.block_private_ptr = v;
-                            })
-                          }
-                        />
-                      ),
-                    },
-                    {
-                      title: '名称',
-                      render: (_, r) => (
-                        <div>
-                          <div style={{ fontWeight: 600 }}>{r.name || r.id}</div>
-                          <div className="mono" style={{ fontSize: 11.5, color: 'var(--faint)' }}>
-                            *.{r.domain_suffix} · TTL {formatDuration(r.ttl)}
-                          </div>
-                        </div>
-                      ),
-                    },
-                    {
-                      title: '本地记录与设备发现',
-                      render: (_, r) => (
-                        <Space wrap size={5}>
-                          <Tag>自定义记录 {r.records.length} 条</Tag>
-                          {r.hosts_files.length > 0 && (
-                            <Tag>Hosts 文件 {r.hosts_files.length} 个</Tag>
-                          )}
-                          {r.dhcp_leases_files.length > 0 && <Tag color="blue">DHCP 租约</Tag>}
-                          {r.enable_arp_ndp && <Tag color="cyan">ARP/NDP</Tag>}
-                          {r.enable_mdns && <Tag color="green">mDNS</Tag>}
-                          {r.enable_llmnr && <Tag color="purple">LLMNR</Tag>}
-                        </Space>
-                      ),
-                    },
-                    {
-                      title: '操作',
-                      width: 240,
-                      render: (_, r) => (
-                        <Space size={6}>
-                          <Button
-                            size="small"
-                            className="rigel-btn"
-                            onClick={() => setLocalModal({ open: true, editing: structuredClone(r) })}
-                          >
-                            编辑
-                          </Button>
-                          <Button
-                            size="small"
-                            className="rigel-btn"
-                            onClick={async () => {
-                              const res = await api.getLocalDevices(r.id);
-                              setDevicesDrawer({
-                                open: true,
-                                title: r.name || '本地解析',
-                                items: res.items,
-                              });
-                            }}
-                          >
-                            已发现设备
-                          </Button>
-                          <Button
-                            size="small"
-                            className="rigel-btn rigel-btn-danger"
-                            onClick={() =>
-                              saveResources((res) => {
-                                res.local_dns = res.local_dns.filter((x) => x.id !== r.id);
-                              })
-                            }
-                          >
-                            删除
-                          </Button>
-                        </Space>
-                      ),
-                    },
-                  ]}
-                />
-              </>
             ),
           },
           {
@@ -1810,40 +1853,256 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                     }}
                   />
                 </Space>
-                <Space wrap>
-                  <Input
+                <Space wrap style={{ width: '100%' }}>
+                  <Select
+                    mode="tags"
                     size="small"
-                    style={{ width: 320 }}
-                    placeholder="IPv4 出口探针 URL（逗号分隔，支持 http/dns://）"
-                    value={(srv.ecs_probe_urls_v4 ?? (srv.ecs_probe_url ? [srv.ecs_probe_url] : [])).join(', ')}
-                    onChange={(e) => {
-                      const list = e.target.value
-                        .split(',')
-                        .map((x) => x.trim())
-                        .filter(Boolean);
+                    style={{ width: 325 }}
+                    tokenSeparators={[',', ' ', '\n']}
+                    placeholder="IPv4 探针地址"
+                    value={srv.ecs_probe_urls_v4 ?? (srv.ecs_probe_url ? [srv.ecs_probe_url] : [])}
+                    onChange={(list) => {
+                      const clean = list.map((x) => x.trim()).filter(Boolean);
                       const next = [...upModal.editing!.servers];
-                      next[idx] = { ...srv, ecs_probe_urls_v4: list, ecs_probe_url: null };
+                      next[idx] = { ...srv, ecs_probe_urls_v4: clean, ecs_probe_url: null };
                       setUpModal({ open: true, editing: { ...upModal.editing!, servers: next } });
                     }}
                   />
-                  <Input
+                  <Select
+                    mode="tags"
                     size="small"
-                    style={{ width: 320 }}
-                    placeholder="IPv6 出口探针 URL（逗号分隔，支持 http/dns://）"
-                    value={(srv.ecs_probe_urls_v6 ?? []).join(', ')}
-                    onChange={(e) => {
-                      const list = e.target.value
-                        .split(',')
-                        .map((x) => x.trim())
-                        .filter(Boolean);
+                    style={{ width: 325 }}
+                    tokenSeparators={[',', ' ', '\n']}
+                    placeholder="IPv6 探针地址"
+                    value={srv.ecs_probe_urls_v6 ?? []}
+                    onChange={(list) => {
+                      const clean = list.map((x) => x.trim()).filter(Boolean);
                       const next = [...upModal.editing!.servers];
-                      next[idx] = { ...srv, ecs_probe_urls_v6: list };
+                      next[idx] = { ...srv, ecs_probe_urls_v6: clean };
                       setUpModal({ open: true, editing: { ...upModal.editing!, servers: next } });
                     }}
                   />
                 </Space>
               </div>
             ))}
+          </div>
+        )}
+      </Modal>
+
+      {/* Egress Probe Modal */}
+      <Modal
+        title="配置双栈出口探针"
+        width={680}
+        open={probeModal.open}
+        onCancel={() => setProbeModal({ open: false, editing: null })}
+        onOk={async () => {
+          const ed = probeModal.editing;
+          if (!ed || !ed.name.trim()) {
+            message.error('请填写探针名称');
+            return;
+          }
+          const ok = await saveResources((res) => {
+            const list = [...(res.egress_probes ?? [])];
+            const idx = list.findIndex((x) => x.id === ed.id);
+            if (idx >= 0) list[idx] = ed;
+            else list.push(ed);
+            res.egress_probes = list;
+          });
+          if (ok) setProbeModal({ open: false, editing: null });
+        }}
+        okText="保存并热重载"
+      >
+        {probeModal.editing && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <Space wrap>
+              <Input
+                style={{ width: 240 }}
+                addonBefore="线路名称"
+                placeholder="如 电信出口 / 联通出口 / 移动出口"
+                value={probeModal.editing.name}
+                onChange={(e) =>
+                  setProbeModal({
+                    open: true,
+                    editing: { ...probeModal.editing!, name: e.target.value },
+                  })
+                }
+              />
+              <InputNumber
+                style={{ width: 155 }}
+                min={30}
+                max={86400}
+                addonBefore="周期"
+                addonAfter="秒"
+                value={probeModal.editing.refresh_secs}
+                onChange={(v) =>
+                  setProbeModal({
+                    open: true,
+                    editing: { ...probeModal.editing!, refresh_secs: v ?? 600 },
+                  })
+                }
+              />
+              <InputNumber
+                style={{ width: 115 }}
+                min={0}
+                max={32}
+                addonBefore="v4 /"
+                value={probeModal.editing.v4_prefix}
+                onChange={(v) =>
+                  setProbeModal({
+                    open: true,
+                    editing: { ...probeModal.editing!, v4_prefix: v ?? 24 },
+                  })
+                }
+              />
+              <InputNumber
+                style={{ width: 115 }}
+                min={0}
+                max={128}
+                addonBefore="v6 /"
+                value={probeModal.editing.v6_prefix}
+                onChange={(v) =>
+                  setProbeModal({
+                    open: true,
+                    editing: { ...probeModal.editing!, v6_prefix: v ?? 56 },
+                  })
+                }
+              />
+            </Space>
+
+            <Space wrap>
+              <InputNumber
+                style={{ width: 135 }}
+                min={0}
+                max={63}
+                addonBefore="DSCP"
+                placeholder="0-63"
+                value={probeModal.editing.dscp ?? undefined}
+                onChange={(v) =>
+                  setProbeModal({
+                    open: true,
+                    editing: { ...probeModal.editing!, dscp: v ?? null },
+                  })
+                }
+              />
+              <InputNumber
+                style={{ width: 150 }}
+                min={0}
+                addonBefore="MARK"
+                placeholder="SO_MARK"
+                value={probeModal.editing.so_mark ?? undefined}
+                onChange={(v) =>
+                  setProbeModal({
+                    open: true,
+                    editing: { ...probeModal.editing!, so_mark: v ?? null },
+                  })
+                }
+              />
+              <Input
+                style={{ width: 150 }}
+                placeholder="出站绑定网卡"
+                value={probeModal.editing.bind_interface ?? ''}
+                onChange={(e) =>
+                  setProbeModal({
+                    open: true,
+                    editing: { ...probeModal.editing!, bind_interface: e.target.value.trim() || null },
+                  })
+                }
+              />
+            </Space>
+
+            <Space wrap>
+              <Input
+                style={{ width: 220 }}
+                placeholder="出站源 IPv4"
+                value={probeModal.editing.bind_ip ?? ''}
+                onChange={(e) =>
+                  setProbeModal({
+                    open: true,
+                    editing: { ...probeModal.editing!, bind_ip: e.target.value.trim() || null },
+                  })
+                }
+              />
+              <Input
+                style={{ width: 280 }}
+                placeholder="出站源 IPv6"
+                value={probeModal.editing.bind_ip_v6 ?? ''}
+                onChange={(e) =>
+                  setProbeModal({
+                    open: true,
+                    editing: { ...probeModal.editing!, bind_ip_v6: e.target.value.trim() || null },
+                  })
+                }
+              />
+            </Space>
+
+            <div>
+              <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>
+                IPv4 探针地址
+              </div>
+              <Select
+                mode="tags"
+                style={{ width: '100%' }}
+                tokenSeparators={[',', ' ', '\n']}
+                placeholder="https://4.ipw.cn"
+                value={probeModal.editing.probe_urls_v4 ?? []}
+                onChange={(list) =>
+                  setProbeModal({
+                    open: true,
+                    editing: {
+                      ...probeModal.editing!,
+                      probe_urls_v4: list.map((x) => x.trim()).filter(Boolean),
+                    },
+                  })
+                }
+              />
+            </div>
+
+            <div>
+              <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>
+                IPv6 探针地址
+              </div>
+              <Select
+                mode="tags"
+                style={{ width: '100%' }}
+                tokenSeparators={[',', ' ', '\n']}
+                placeholder="https://6.ipw.cn"
+                value={probeModal.editing.probe_urls_v6 ?? []}
+                onChange={(list) =>
+                  setProbeModal({
+                    open: true,
+                    editing: {
+                      ...probeModal.editing!,
+                      probe_urls_v6: list.map((x) => x.trim()).filter(Boolean),
+                    },
+                  })
+                }
+              />
+            </div>
+
+            <Space wrap>
+              <Input
+                style={{ width: 230 }}
+                placeholder="静态兜底 IPv4 ECS"
+                value={probeModal.editing.fallback_v4 ?? ''}
+                onChange={(e) =>
+                  setProbeModal({
+                    open: true,
+                    editing: { ...probeModal.editing!, fallback_v4: e.target.value.trim() || null },
+                  })
+                }
+              />
+              <Input
+                style={{ width: 270 }}
+                placeholder="静态兜底 IPv6 ECS"
+                value={probeModal.editing.fallback_v6 ?? ''}
+                onChange={(e) =>
+                  setProbeModal({
+                    open: true,
+                    editing: { ...probeModal.editing!, fallback_v6: e.target.value.trim() || null },
+                  })
+                }
+              />
+            </Space>
           </div>
         )}
       </Modal>
@@ -2077,219 +2336,6 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
             {renderSubEditor(ipModal.editing.subscriptions, (subs) =>
               setIpModal({ open: true, editing: { ...ipModal.editing!, subscriptions: subs } }),
             )}
-          </div>
-        )}
-      </Modal>
-
-      {/* Local DNS Modal */}
-      <Modal
-        title="配置局域网本地解析"
-        width={720}
-        open={localModal.open}
-        onCancel={() => setLocalModal({ open: false, editing: null })}
-        onOk={async () => {
-          const ed = localModal.editing;
-          if (!ed || !ed.name.trim()) return;
-          const ok = await saveResources((r) => {
-            const idx = r.local_dns.findIndex((x) => x.id === ed.id);
-            if (idx >= 0) r.local_dns[idx] = ed;
-            else r.local_dns.push(ed);
-          });
-          if (ok) setLocalModal({ open: false, editing: null });
-        }}
-        okText="保存并热重载"
-      >
-        {localModal.editing && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <Space wrap>
-              <Input
-                addonBefore="名称"
-                style={{ width: 220 }}
-                value={localModal.editing.name}
-                onChange={(e) =>
-                  setLocalModal({
-                    open: true,
-                    editing: { ...localModal.editing!, name: e.target.value },
-                  })
-                }
-              />
-              <Input
-                addonBefore="本地域名后缀"
-                style={{ width: 170 }}
-                value={localModal.editing.domain_suffix}
-                onChange={(e) =>
-                  setLocalModal({
-                    open: true,
-                    editing: { ...localModal.editing!, domain_suffix: e.target.value },
-                  })
-                }
-              />
-              <InputNumber
-                addonBefore="默认 TTL"
-                addonAfter="秒"
-                min={1}
-                value={localModal.editing.ttl}
-                onChange={(v) =>
-                  setLocalModal({
-                    open: true,
-                    editing: { ...localModal.editing!, ttl: v ?? 60 },
-                  })
-                }
-              />
-            </Space>
-
-            <Space wrap size={16}>
-              <Space>
-                <Switch
-                  size="small"
-                  checked={localModal.editing.enable_arp_ndp}
-                  onChange={(v) =>
-                    setLocalModal({
-                      open: true,
-                      editing: { ...localModal.editing!, enable_arp_ndp: v },
-                    })
-                  }
-                />
-                <span>ARP/NDP 设备发现</span>
-              </Space>
-              <Space>
-                <Switch
-                  size="small"
-                  checked={localModal.editing.enable_mdns}
-                  onChange={(v) =>
-                    setLocalModal({
-                      open: true,
-                      editing: { ...localModal.editing!, enable_mdns: v },
-                    })
-                  }
-                />
-                <span>mDNS 被动发现</span>
-              </Space>
-              <Space>
-                <Switch
-                  size="small"
-                  checked={localModal.editing.enable_llmnr}
-                  onChange={(v) =>
-                    setLocalModal({
-                      open: true,
-                      editing: { ...localModal.editing!, enable_llmnr: v },
-                    })
-                  }
-                />
-                <span>LLMNR 被动发现</span>
-              </Space>
-              <Space>
-                <Switch
-                  size="small"
-                  checked={localModal.editing.block_unqualified}
-                  onChange={(v) =>
-                    setLocalModal({
-                      open: true,
-                      editing: { ...localModal.editing!, block_unqualified: v },
-                    })
-                  }
-                />
-                <span>拦截无后缀主机名</span>
-              </Space>
-            </Space>
-
-            <Select
-              mode="tags"
-              placeholder="DHCP 租约文件路径"
-              value={localModal.editing.dhcp_leases_files}
-              onChange={(vals) =>
-                setLocalModal({
-                  open: true,
-                  editing: { ...localModal.editing!, dhcp_leases_files: vals },
-                })
-              }
-            />
-
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ fontWeight: 550 }}>自定义解析记录</span>
-              <Button
-                size="small"
-                className="rigel-btn"
-                icon={<Plus size={12} strokeWidth={1.75} />}
-                onClick={() =>
-                  setLocalModal({
-                    open: true,
-                    editing: {
-                      ...localModal.editing!,
-                      records: [
-                        ...localModal.editing!.records,
-                        { domain: 'host.lan', type: 'A', value: '192.0.2.1' },
-                      ],
-                    },
-                  })
-                }
-              >
-                添加记录
-              </Button>
-            </div>
-
-            {localModal.editing.records.map((rec, idx) => (
-              <Space key={idx} style={{ width: '100%' }}>
-                <Input
-                  size="small"
-                  style={{ width: 190 }}
-                  placeholder="域名或 *.lan"
-                  value={rec.domain}
-                  onChange={(e) => {
-                    const next = [...localModal.editing!.records];
-                    next[idx] = { ...rec, domain: e.target.value };
-                    setLocalModal({
-                      open: true,
-                      editing: { ...localModal.editing!, records: next },
-                    });
-                  }}
-                />
-                <Select
-                  size="small"
-                  style={{ width: 96 }}
-                  value={rec.type}
-                  onChange={(v) => {
-                    const next = [...localModal.editing!.records];
-                    next[idx] = { ...rec, type: v };
-                    setLocalModal({
-                      open: true,
-                      editing: { ...localModal.editing!, records: next },
-                    });
-                  }}
-                  options={RR_TYPES.map((t) => ({ value: t, label: t }))}
-                />
-                <Input
-                  size="small"
-                  style={{ width: 280 }}
-                  placeholder="记录值"
-                  value={rec.value}
-                  onChange={(e) => {
-                    const next = [...localModal.editing!.records];
-                    next[idx] = { ...rec, value: e.target.value };
-                    setLocalModal({
-                      open: true,
-                      editing: { ...localModal.editing!, records: next },
-                    });
-                  }}
-                />
-                <Button
-                  size="small"
-                  type="text"
-                  danger
-                  onClick={() =>
-                    setLocalModal({
-                      open: true,
-                      editing: {
-                        ...localModal.editing!,
-                        records: localModal.editing!.records.filter((_, i) => i !== idx),
-                      },
-                    })
-                  }
-                >
-                  删除
-                </Button>
-              </Space>
-            ))}
           </div>
         )}
       </Modal>
@@ -2816,34 +2862,6 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
               dataIndex: 'age_secs',
               width: 110,
               render: (v: number) => <span className="numeric">{formatDuration(v)}</span>,
-            },
-          ]}
-        />
-      </Drawer>
-
-      {/* Local Discovered Devices Drawer */}
-      <Drawer
-        title={`局域网已发现设备 · ${devicesDrawer.title}`}
-        width={620}
-        open={devicesDrawer.open}
-        onClose={() => setDevicesDrawer({ open: false, title: '', items: [] })}
-      >
-        <Table
-          size="small"
-          rowKey="ip"
-          dataSource={devicesDrawer.items}
-          columns={[
-            { title: 'IP 地址', dataIndex: 'ip', render: (v: string) => <span className="mono">{v}</span> },
-            { title: '设备主机名', dataIndex: 'hostname' },
-            {
-              title: 'MAC 地址',
-              dataIndex: 'mac',
-              render: (v: string | null) => <span className="mono">{v || '—'}</span>,
-            },
-            {
-              title: '发现来源',
-              dataIndex: 'source',
-              render: (v: string) => <Tag>{DEVICE_SOURCE_LABELS[v] ?? v}</Tag>,
             },
           ]}
         />

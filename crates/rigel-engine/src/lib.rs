@@ -16,6 +16,7 @@ use crate::executor::{CompiledWorkflowSet, run_workflow};
 use crate::resources::ResourceHub;
 
 pub use resources::cache::CacheEntryView;
+pub use resources::egress_probe::EgressProbeStatus;
 pub use resources::local_dns::DeviceProfile;
 pub use resources::log_store::{QueryRecord, RecordQueryFilter, RecordQueryPage};
 pub use resources::optimizer::IpProbeView;
@@ -76,6 +77,14 @@ impl DnsEngine for RigelEngine {
             .map(|u| u.status_json())
             .collect();
         upstreams.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+
+        let mut egress_probes: Vec<_> = self
+            .resources
+            .egress_probes
+            .values()
+            .map(|p| p.status_json())
+            .collect();
+        egress_probes.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
 
         let mut caches: Vec<_> = self
             .resources
@@ -151,6 +160,7 @@ impl DnsEngine for RigelEngine {
 
         serde_json::json!({
             "upstreams": upstreams,
+            "egress_probes": egress_probes,
             "caches": caches,
             "optimizers": optimizers,
             "adblocks": adblocks,

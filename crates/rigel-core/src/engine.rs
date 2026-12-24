@@ -21,6 +21,8 @@ pub struct ReloadStash {
     pub cache_stores: HashMap<String, Arc<dyn Any + Send + Sync>>,
     /// Key: upstream group `id` -> serialized `Vec<DynamicEcsState>`.
     pub dynamic_ecs: HashMap<String, serde_json::Value>,
+    /// Key: egress probe `id` -> serialized `EgressProbeStatus`.
+    pub egress_probes: HashMap<String, serde_json::Value>,
     /// Key: log store `id` -> serialized recent `Vec<QueryRecord>`.
     pub audit_tails: HashMap<String, serde_json::Value>,
     /// Key: dynamic domain_set `id` -> serialized `Vec<LearnedDomainEntry>`.

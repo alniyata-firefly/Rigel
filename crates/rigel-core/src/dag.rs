@@ -30,6 +30,7 @@ pub fn validate_config_graph(cfg: &RigelConfig) -> Result<ValidationReport> {
 
     // 1. Collect unique resource ID sets.
     let upstream_ids = unique_ids(cfg.resources.upstreams.iter().map(|r| r.id.as_str()), "upstream")?;
+    let egress_probe_ids = unique_ids(cfg.resources.egress_probes.iter().map(|r| r.id.as_str()), "egress_probe")?;
     let domain_set_ids = unique_ids(cfg.resources.domain_sets.iter().map(|r| r.id.as_str()), "domain_set")?;
     let ip_set_ids = unique_ids(cfg.resources.ip_sets.iter().map(|r| r.id.as_str()), "ip_set")?;
     let adblock_ids = unique_ids(cfg.resources.adblocks.iter().map(|r| r.id.as_str()), "adblock")?;
@@ -41,6 +42,30 @@ pub fn validate_config_graph(cfg: &RigelConfig) -> Result<ValidationReport> {
 
     let workflow_ids = unique_ids(cfg.workflows.iter().map(|w| w.id.as_str()), "workflow")?;
     let _listener_ids = unique_ids(cfg.listeners.iter().map(|l| l.id.as_str()), "listener")?;
+
+    // Check egress_probe parameter bounds.
+    for ep in &cfg.resources.egress_probes {
+        if let Some(d) = ep.dscp
+            && d > 63
+        {
+            return Err(RigelError::Config(format!(
+                "egress_probe '{}': dscp {} exceeds 63",
+                ep.id, d
+            )));
+        }
+        if ep.v4_prefix > 32 {
+            return Err(RigelError::Config(format!(
+                "egress_probe '{}': v4_prefix {} exceeds 32",
+                ep.id, ep.v4_prefix
+            )));
+        }
+        if ep.v6_prefix > 128 {
+            return Err(RigelError::Config(format!(
+                "egress_probe '{}': v6_prefix {} exceeds 128",
+                ep.id, ep.v6_prefix
+            )));
+        }
+    }
 
     // Check rate_limit prefix ranges cleanly.
     for rl in &cfg.resources.rate_limits {
@@ -163,6 +188,7 @@ pub fn validate_config_graph(cfg: &RigelConfig) -> Result<ValidationReport> {
                     backup_upstreams,
                     strategy,
                     hedge_delay_ms,
+                    egress_probe_ids: node_probe_ids,
                     ..
                 } => {
                     if upstreams.is_empty() {
@@ -170,6 +196,14 @@ pub fn validate_config_graph(cfg: &RigelConfig) -> Result<ValidationReport> {
                             "workflow '{}' query node '{}' requires at least one upstream group",
                             wf.id, node.id
                         )));
+                    }
+                    for pid in node_probe_ids {
+                        if !egress_probe_ids.contains(pid.as_str()) {
+                            return Err(RigelError::Config(format!(
+                                "workflow '{}' query node '{}' references missing egress_probe '{pid}'",
+                                wf.id, node.id
+                            )));
+                        }
                     }
                     if strategy.eq_ignore_ascii_case("hedged") {
                         if backup_upstreams.is_empty() {
@@ -203,12 +237,24 @@ pub fn validate_config_graph(cfg: &RigelConfig) -> Result<ValidationReport> {
                     }
                 }
                 NodeConfig::Transform {
+                    ecs,
                     filter_rdata,
                     learn_domain_set_id,
                     learn_domain_set_ids,
                     call_subflow_id,
                     ..
                 } => {
+                    if let Some(ecs_cfg) = ecs
+                        && ecs_cfg.mode.trim().eq_ignore_ascii_case("probe")
+                    {
+                        let pid = ecs_cfg.probe_id.as_deref().map(str::trim).unwrap_or("");
+                        if pid.is_empty() || !egress_probe_ids.contains(pid) {
+                            return Err(RigelError::Config(format!(
+                                "workflow '{}' transform '{}' ECS probe mode references missing egress_probe '{pid}'",
+                                wf.id, node.id
+                            )));
+                        }
+                    }
                     if let Some(fr) = filter_rdata {
                         for id in &fr.ip_set_ids {
                             if !ip_set_ids.contains(id.as_str()) {

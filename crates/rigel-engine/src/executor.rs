@@ -32,7 +32,9 @@ use rigel_proto::{
 use crate::resources::ResourceHub;
 use crate::resources::cache::{CacheKey, SingleflightAcquire};
 use crate::resources::rate_limit::RateLimitDecision;
-use crate::resources::upstreams::{UpstreamGroupResource, race_merge_groups};
+use crate::resources::upstreams::{
+    UpstreamGroupResource, race_merge_groups, race_merge_probe_branches,
+};
 
 const MAX_RECURSION_DEPTH: u8 = 16;
 
@@ -89,6 +91,7 @@ pub struct CompiledTransform {
 struct CompiledEcs {
     mode: String,
     preset: Option<ClientSubnet>,
+    probe_id: Option<String>,
     v4_mask: u8,
     v6_mask: u8,
     respect_privacy_zero: bool,
@@ -159,6 +162,8 @@ pub enum CompiledNodeBody {
         rr_cursor: AtomicU64,
         strategy: String,
         hedge_delay: Duration,
+        egress_probe_ids: Vec<String>,
+        apply_probe_egress_binding: bool,
         aggregate_window: Duration,
         max_merge_ips: usize,
         health_key: Option<String>,
@@ -220,6 +225,8 @@ fn compile_workflow(wf: &WorkflowConfig) -> Result<CompiledWorkflow> {
                 skip_cache_on_failover,
                 strategy,
                 hedge_delay_ms,
+                egress_probe_ids,
+                apply_probe_egress_binding,
                 aggregate_window_ms,
                 max_merge_ips,
                 health,
@@ -248,6 +255,12 @@ fn compile_workflow(wf: &WorkflowConfig) -> Result<CompiledWorkflow> {
                     rr_cursor: AtomicU64::new(0),
                     strategy: strategy.trim().to_ascii_lowercase(),
                     hedge_delay: Duration::from_millis((*hedge_delay_ms).clamp(10, 10_000)),
+                    egress_probe_ids: egress_probe_ids
+                        .iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                    apply_probe_egress_binding: *apply_probe_egress_binding,
                     aggregate_window: Duration::from_millis((*aggregate_window_ms).min(2000)),
                     max_merge_ips: (*max_merge_ips).clamp(1, 64),
                     health_key: health.enabled.then(|| format!("{}:{}", wf.id, n.id)),
@@ -566,6 +579,7 @@ fn compile_ecs(cfg: &EcsTransformConfig) -> Result<CompiledEcs> {
     Ok(CompiledEcs {
         mode: cfg.mode.trim().to_ascii_lowercase(),
         preset,
+        probe_id: cfg.probe_id.clone().filter(|s| !s.trim().is_empty()),
         v4_mask: cfg.v4_mask,
         v6_mask: cfg.v6_mask,
         respect_privacy_zero: cfg.respect_privacy_zero,
@@ -822,6 +836,8 @@ fn run_from_node<'a>(
                     rr_cursor,
                     strategy,
                     hedge_delay,
+                    egress_probe_ids,
+                    apply_probe_egress_binding,
                     aggregate_window,
                     max_merge_ips,
                     health_key,
@@ -880,7 +896,53 @@ fn run_from_node<'a>(
                     let mut sub = ctx.fork_for_subquery(ctx.request.clone());
                     let mut served_by_backup = false;
                     let query_fut = async {
-                        if strategy == "hedged" && !backup_upstream_ids.is_empty() {
+                        if !egress_probe_ids.is_empty() && !groups.is_empty() {
+                            let qtype = ctx.first_qtype();
+                            let respect_priv = ecs_privacy_zero(&ctx.request);
+                            let mut branches: Vec<(Arc<UpstreamGroupResource>, Option<ClientSubnet>)> =
+                                Vec::new();
+                            for pid in egress_probe_ids {
+                                let ecs_opt = if respect_priv {
+                                    None
+                                } else {
+                                    resources
+                                        .egress_probes
+                                        .get(pid)
+                                        .and_then(|p| p.current_ecs_for(qtype))
+                                };
+                                for (uid, base_grp) in upstream_ids.iter().zip(groups.iter()) {
+                                    let target_grp = if *apply_probe_egress_binding {
+                                        resources
+                                            .probe_bound_upstreams
+                                            .get(&(uid.clone(), pid.clone()))
+                                            .cloned()
+                                            .unwrap_or_else(|| base_grp.clone())
+                                    } else {
+                                        base_grp.clone()
+                                    };
+                                    branches.push((target_grp, ecs_opt));
+                                    if strategy != "race_merge" {
+                                        break;
+                                    }
+                                }
+                            }
+                            if branches.len() == 1 {
+                                let (grp, ecs_opt) = branches.into_iter().next().unwrap();
+                                if let Some(cs) = ecs_opt {
+                                    set_ecs(&mut sub.request, Some(cs));
+                                }
+                                grp.query_ctx(&mut sub).await
+                            } else if !branches.is_empty() {
+                                let agg = if aggregate_window.is_zero() {
+                                    Duration::from_millis(80)
+                                } else {
+                                    *aggregate_window
+                                };
+                                race_merge_probe_branches(branches, &mut sub, agg, *max_merge_ips).await
+                            } else {
+                                groups[0].query_ctx(&mut sub).await
+                            }
+                        } else if strategy == "hedged" && !backup_upstream_ids.is_empty() {
                             let b_groups: Vec<Arc<UpstreamGroupResource>> = backup_upstream_ids
                                 .iter()
                                 .filter_map(|id| resources.upstreams.get(id).cloned())
@@ -1123,7 +1185,7 @@ fn run_from_node<'a>(
 
 fn apply_transform_pre(
     tr: &CompiledTransform,
-    _resources: &ResourceHub,
+    resources: &ResourceHub,
     ctx: &mut QueryContext,
 ) -> Option<(rigel_proto::Name, String)> {
     if tr.skip_parent_cache {
@@ -1153,6 +1215,14 @@ fn apply_transform_pre(
             }
             "preset" => {
                 if let Some(cs) = ecs.preset {
+                    set_ecs(&mut ctx.request, Some(cs));
+                }
+            }
+            "probe" => {
+                if let Some(pid) = ecs.probe_id.as_deref()
+                    && let Some(probe) = resources.egress_probes.get(pid)
+                    && let Some(cs) = probe.current_ecs_for(ctx.first_qtype())
+                {
                     set_ecs(&mut ctx.request, Some(cs));
                 }
             }

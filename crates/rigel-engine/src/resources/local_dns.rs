@@ -14,14 +14,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rigel_core::{LocalDnsConfig, QueryContext, Result, RigelError, parse_ptr_ip};
 use rigel_proto::{
-    A, AAAA, IpClass, PTR, RData, Record, RecordType, ResponseCode, attach_synthetic_soa,
-    build_static_rdata, canonicalize_ip, classify_ip, decode_message, make_response,
-    normalize_domain, parse_fqdn, parse_record_type,
+    A, AAAA, IpClass, Message, PTR, Query, RData, Record, RecordType, ResponseCode,
+    attach_synthetic_soa, build_static_rdata, canonicalize_ip, classify_ip, decode_message,
+    encode_message, make_response, normalize_domain, parse_fqdn, parse_record_type,
 };
+use rigel_storage::{LanClientRow, StateStore};
 use serde::Serialize;
 use socket2::{Domain, Protocol as SockProto, Socket, Type};
 use tokio::net::UdpSocket;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tracing::{debug, warn};
 
 fn unix_now() -> u64 {
@@ -373,7 +374,6 @@ impl LocalTable {
     }
 }
 
-#[derive(Debug)]
 pub struct LocalDnsResource {
     pub id: String,
     cfg: LocalDnsConfig,
@@ -381,10 +381,23 @@ pub struct LocalDnsResource {
     default_ttl: u32,
     table: Arc<RwLock<LocalTable>>,
     discovered: Arc<RwLock<HashMap<IpAddr, DeviceProfile>>>,
+    state_store: Arc<RwLock<Option<Arc<dyn StateStore>>>>,
+    ptr_tx: RwLock<Option<mpsc::Sender<IpAddr>>>,
+    ptr_cooldown: RwLock<HashMap<IpAddr, u64>>,
+    dirty: Arc<AtomicBool>,
     last_check_unix: AtomicU64,
     last_mtime_hash: AtomicU64,
     running: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
+}
+
+impl std::fmt::Debug for LocalDnsResource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalDnsResource")
+            .field("id", &self.id)
+            .field("suffix", &self.suffix)
+            .finish()
+    }
 }
 
 impl LocalDnsResource {
@@ -400,11 +413,80 @@ impl LocalDnsResource {
             default_ttl,
             table: Arc::new(RwLock::new(table)),
             discovered: Arc::new(RwLock::new(HashMap::new())),
+            state_store: Arc::new(RwLock::new(None)),
+            ptr_tx: RwLock::new(None),
+            ptr_cooldown: RwLock::new(HashMap::new()),
+            dirty: Arc::new(AtomicBool::new(false)),
             last_check_unix: AtomicU64::new(unix_now()),
             last_mtime_hash: AtomicU64::new(sig),
             running: Arc::new(AtomicBool::new(false)),
             stop_notify: Arc::new(Notify::new()),
         })
+    }
+
+    pub fn attach_state_store(&self, store: Arc<dyn StateStore>) {
+        if let Ok(mut g) = self.state_store.write() {
+            *g = Some(store);
+        }
+    }
+
+    pub async fn restore_from_state_store(&self) {
+        let store = self
+            .state_store
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let Some(store) = store else {
+            return;
+        };
+        let Ok(rows) = store.load_lan_clients().await else {
+            return;
+        };
+        if let Ok(mut g) = self.discovered.write() {
+            for r in rows {
+                if let Ok(ip) = r.ip.parse::<IpAddr>() {
+                    let ip = canonicalize_ip(ip);
+                    g.entry(ip).or_insert(DeviceProfile {
+                        ip: ip.to_string(),
+                        hostname: r.hostname,
+                        mac: r.mac,
+                        source: r.source,
+                        last_seen_unix: r.last_seen_unix,
+                    });
+                }
+            }
+        }
+    }
+
+    pub async fn flush_to_state_store(&self) {
+        let store = self
+            .state_store
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let Some(store) = store else {
+            return;
+        };
+        let rows: Vec<LanClientRow> = self
+            .discovered
+            .read()
+            .ok()
+            .map(|g| {
+                g.values()
+                    .map(|d| LanClientRow {
+                        ip: d.ip.clone(),
+                        hostname: d.hostname.clone(),
+                        mac: d.mac.clone(),
+                        source: d.source.clone(),
+                        last_seen_unix: d.last_seen_unix,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !rows.is_empty() {
+            let _ = store.upsert_lan_clients(&rows).await;
+            self.dirty.store(false, Ordering::Release);
+        }
     }
 
     fn compute_mtime_sig(cfg: &LocalDnsConfig) -> u64 {
@@ -492,35 +574,105 @@ impl LocalDnsResource {
 
     pub fn resolve_device_name(&self, ip: IpAddr) -> Option<String> {
         let ip = canonicalize_ip(ip);
-        if let Ok(g) = self.discovered.read()
-            && let Some(dev) = g.get(&ip)
-        {
-            return Some(dev.hostname.clone());
-        }
+        let mut found: Option<String> = None;
+        let mut needs_observe = false;
+        let now = unix_now();
+
         if let Ok(g) = self.table.read()
             && let Some(dev) = g.devices.get(&ip)
             && dev.hostname != dev.ip
         {
-            return Some(dev.hostname.clone());
+            found = Some(dev.hostname.clone());
         }
-        None
+
+        if let Ok(g) = self.discovered.read() {
+            if let Some(dev) = g.get(&ip) {
+                if found.is_none() && dev.hostname != dev.ip {
+                    found = Some(dev.hostname.clone());
+                }
+                if now.saturating_sub(dev.last_seen_unix) >= 60 {
+                    needs_observe = true;
+                }
+            } else {
+                needs_observe = true;
+            }
+        }
+
+        if self.cfg.auto_track_clients && is_trackable_lan_ip(ip) {
+            if needs_observe
+                && let Ok(mut g) = self.discovered.write()
+                && (g.len() < 4096 || g.contains_key(&ip))
+            {
+                g.entry(ip)
+                    .and_modify(|d| {
+                        d.last_seen_unix = now;
+                    })
+                    .or_insert_with(|| DeviceProfile {
+                        ip: ip.to_string(),
+                        hostname: found.clone().unwrap_or_else(|| ip.to_string()),
+                        mac: None,
+                        source: "query".into(),
+                        last_seen_unix: now,
+                    });
+                self.dirty.store(true, Ordering::Release);
+            }
+
+            // Trigger rate-limited async PTR lookup if we still lack a friendly hostname.
+            if found.is_none() && !self.cfg.ptr_resolvers.is_empty() {
+                let due = self
+                    .ptr_cooldown
+                    .read()
+                    .ok()
+                    .is_none_or(|m| m.get(&ip).is_none_or(|t| now.saturating_sub(*t) >= 600));
+                if due {
+                    if let Ok(mut m) = self.ptr_cooldown.write() {
+                        if m.len() > 8192 {
+                            m.retain(|_, ts| now.saturating_sub(*ts) < 600);
+                        }
+                        m.insert(ip, now);
+                    }
+                    if let Ok(tx_g) = self.ptr_tx.read()
+                        && let Some(ref tx) = *tx_g
+                    {
+                        let _ = tx.try_send(ip);
+                    }
+                }
+            }
+        }
+
+        found
     }
 
     pub fn list_devices(&self) -> Vec<DeviceProfile> {
         self.maybe_reload_files();
         let mut merged: HashMap<String, DeviceProfile> = HashMap::new();
-        if let Ok(g) = self.table.read() {
-            for dev in g.devices.values() {
-                merged.insert(dev.ip.clone(), dev.clone());
-            }
-        }
         if let Ok(g) = self.discovered.read() {
             for dev in g.values() {
                 merged.insert(dev.ip.clone(), dev.clone());
             }
         }
+        if let Ok(g) = self.table.read() {
+            for dev in g.devices.values() {
+                merged
+                    .entry(dev.ip.clone())
+                    .and_modify(|cur| {
+                        if dev.source == "static" || dev.source == "hosts" || dev.source == "dhcp" {
+                            cur.hostname = dev.hostname.clone();
+                            cur.source = dev.source.clone();
+                        } else if cur.hostname == cur.ip && dev.hostname != dev.ip {
+                            cur.hostname = dev.hostname.clone();
+                            cur.source = dev.source.clone();
+                        }
+                        if cur.mac.is_none() && dev.mac.is_some() {
+                            cur.mac = dev.mac.clone();
+                        }
+                        cur.last_seen_unix = cur.last_seen_unix.max(dev.last_seen_unix);
+                    })
+                    .or_insert_with(|| dev.clone());
+            }
+        }
         let mut items: Vec<DeviceProfile> = merged.into_values().collect();
-        items.sort_by(|a, b| a.ip.cmp(&b.ip));
+        items.sort_by(|a, b| b.last_seen_unix.cmp(&a.last_seen_unix).then_with(|| a.ip.cmp(&b.ip)));
         items
     }
 
@@ -621,6 +773,93 @@ impl LocalDnsResource {
         if self.running.swap(true, Ordering::AcqRel) {
             return;
         }
+        // Async PTR reverse lookup worker for observed LAN clients
+        let resolvers: Vec<SocketAddr> = self
+            .cfg
+            .ptr_resolvers
+            .iter()
+            .filter_map(|raw| parse_resolver_addr(raw))
+            .collect();
+        if !resolvers.is_empty() {
+            let (tx, mut rx) = mpsc::channel::<IpAddr>(256);
+            if let Ok(mut g) = self.ptr_tx.write() {
+                *g = Some(tx);
+            }
+            let discovered = self.discovered.clone();
+            let dirty = self.dirty.clone();
+            let running = self.running.clone();
+            let stop = self.stop_notify.clone();
+            tokio::spawn(async move {
+                while running.load(Ordering::Acquire) {
+                    tokio::select! {
+                        _ = stop.notified() => break,
+                        maybe_ip = rx.recv() => {
+                            let Some(ip) = maybe_ip else { break };
+                            if let Some(host) = query_ptr_hostname(ip, &resolvers).await {
+                                let now = unix_now();
+                                if let Ok(mut g) = discovered.write() {
+                                    g.entry(ip)
+                                        .and_modify(|d| {
+                                            d.hostname = host.clone();
+                                            d.source = "ptr".into();
+                                            d.last_seen_unix = now;
+                                        })
+                                        .or_insert(DeviceProfile {
+                                            ip: ip.to_string(),
+                                            hostname: host,
+                                            mac: None,
+                                            source: "ptr".into(),
+                                            last_seen_unix: now,
+                                        });
+                                    dirty.store(true, Ordering::Release);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // Periodic state.db persistence flusher for discovered/tracked LAN clients
+        {
+            let discovered = self.discovered.clone();
+            let state_store = self.state_store.clone();
+            let dirty = self.dirty.clone();
+            let running = self.running.clone();
+            let stop = self.stop_notify.clone();
+            tokio::spawn(async move {
+                while running.load(Ordering::Acquire) {
+                    tokio::select! {
+                        _ = stop.notified() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    }
+                    if !dirty.swap(false, Ordering::AcqRel) {
+                        continue;
+                    }
+                    let store = state_store.read().ok().and_then(|g| g.clone());
+                    let Some(store) = store else { continue };
+                    let rows: Vec<LanClientRow> = discovered
+                        .read()
+                        .ok()
+                        .map(|g| {
+                            g.values()
+                                .map(|d| LanClientRow {
+                                    ip: d.ip.clone(),
+                                    hostname: d.hostname.clone(),
+                                    mac: d.mac.clone(),
+                                    source: d.source.clone(),
+                                    last_seen_unix: d.last_seen_unix,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !rows.is_empty() {
+                        let _ = store.upsert_lan_clients(&rows).await;
+                    }
+                }
+            });
+        }
+
         if self.cfg.enable_mdns {
             spawn_multicast_sniffer(
                 "mdns",
@@ -819,4 +1058,84 @@ fn spawn_multicast_sniffer_v6(
             }
         }
     });
+}
+
+fn is_trackable_lan_ip(ip: IpAddr) -> bool {
+    matches!(
+        classify_ip(ip),
+        IpClass::Private | IpClass::Loopback | IpClass::LinkLocal | IpClass::Cgnat
+    )
+}
+
+fn parse_resolver_addr(raw: &str) -> Option<SocketAddr> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(sa) = s.parse::<SocketAddr>() {
+        return Some(sa);
+    }
+    s.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, 53))
+}
+
+fn build_ptr_qname(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, d] = v4.octets();
+            format!("{d}.{c}.{b}.{a}.in-addr.arpa")
+        }
+        IpAddr::V6(v6) => {
+            let mut out = String::with_capacity(73);
+            for &byte in v6.octets().iter().rev() {
+                let lo = byte & 0x0F;
+                let hi = (byte >> 4) & 0x0F;
+                out.push(char::from_digit(lo as u32, 16).unwrap_or('0'));
+                out.push('.');
+                out.push(char::from_digit(hi as u32, 16).unwrap_or('0'));
+                out.push('.');
+            }
+            out.push_str("ip6.arpa");
+            out
+        }
+    }
+}
+
+async fn query_ptr_hostname(ip: IpAddr, resolvers: &[SocketAddr]) -> Option<String> {
+    let ptr_name = build_ptr_qname(ip);
+    let fqdn = parse_fqdn(&ptr_name).ok()?;
+    let mut msg = Message::new();
+    msg.set_id((unix_now() & 0xFFFF) as u16 ^ 0x5A3C);
+    msg.set_recursion_desired(true);
+    msg.add_query(Query::query(fqdn, RecordType::PTR));
+    let wire = encode_message(&msg).ok()?;
+
+    for &srv in resolvers {
+        let bind = if srv.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let Ok(udp) = UdpSocket::bind(bind).await else {
+            continue;
+        };
+        if udp.send_to(&wire, srv).await.is_err() {
+            continue;
+        }
+        let mut buf = [0u8; 1500];
+        let Ok(Ok((n, _))) = tokio::time::timeout(Duration::from_secs(2), udp.recv_from(&mut buf)).await
+        else {
+            continue;
+        };
+        let Ok(resp) = decode_message(&buf[..n]) else {
+            continue;
+        };
+        if resp.response_code() != ResponseCode::NoError {
+            continue;
+        }
+        for ans in resp.answers() {
+            if let RData::PTR(ptr) = ans.data() {
+                let host = normalize_domain(&ptr.0.to_ascii());
+                if !host.is_empty() {
+                    return Some(host);
+                }
+            }
+        }
+    }
+    None
 }

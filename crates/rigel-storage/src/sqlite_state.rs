@@ -20,8 +20,8 @@ use crate::auth_store::{
     exec_upsert_zone, init_auth_schema, read_all_bundles, read_tsig_keys, read_zone_revisions,
 };
 use crate::{
-    HourlyStatDelta, HourlyStatRow, RouteChainRow, RouteMutation, SqliteMemoryProfile, StateStore,
-    detect_sqlite_memory_profile, reverse_domain,
+    HourlyStatDelta, HourlyStatRow, LanClientRow, RouteChainRow, RouteMutation,
+    SqliteMemoryProfile, StateStore, detect_sqlite_memory_profile, reverse_domain,
 };
 
 enum WriteCmd {
@@ -46,6 +46,7 @@ enum WriteCmd {
     },
     UpsertTsigKey(AuthTsigKeyRow, oneshot::Sender<Result<AuthTsigKeyRow>>),
     DeleteTsigKey(String, oneshot::Sender<Result<bool>>),
+    UpsertLanClients(Vec<LanClientRow>, oneshot::Sender<Result<()>>),
     Checkpoint(oneshot::Sender<()>),
 }
 
@@ -152,6 +153,11 @@ impl SqliteStateStore {
                         WriteCmd::DeleteTsigKey(name, reply) => {
                             let res = exec_delete_tsig_key(&mut conn, &name);
                             ops_since_ckpt += 1;
+                            let _ = reply.send(res);
+                        }
+                        WriteCmd::UpsertLanClients(clients, reply) => {
+                            let res = exec_upsert_lan_clients(&mut conn, &clients);
+                            ops_since_ckpt += clients.len() as u64;
                             let _ = reply.send(res);
                         }
                         WriteCmd::Checkpoint(reply) => {
@@ -269,10 +275,80 @@ fn init_state_schema(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_route_active_exp
            ON domain_route_chain(set_id, expire_at) WHERE valid_to IS NULL;
          CREATE INDEX IF NOT EXISTS idx_route_domain_hist
-           ON domain_route_chain(rev_domain, valid_from DESC);",
+           ON domain_route_chain(rev_domain, valid_from DESC);
+         CREATE TABLE IF NOT EXISTS lan_clients (
+           ip             TEXT    PRIMARY KEY,
+           hostname       TEXT    NOT NULL,
+           mac            TEXT,
+           source         TEXT    NOT NULL,
+           last_seen_unix INTEGER NOT NULL
+         );",
     )
     .map_err(|e| RigelError::Runtime(format!("init state.db schema failed: {e}")))?;
     init_auth_schema(conn)
+}
+
+fn exec_upsert_lan_clients(conn: &mut Connection, clients: &[LanClientRow]) -> Result<()> {
+    if clients.is_empty() {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction()
+        .map_err(|e| RigelError::Runtime(format!("lan_clients tx failed: {e}")))?;
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT INTO lan_clients (ip, hostname, mac, source, last_seen_unix)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(ip) DO UPDATE SET
+                   hostname = CASE
+                     WHEN excluded.hostname != excluded.ip THEN excluded.hostname
+                     ELSE lan_clients.hostname
+                   END,
+                   mac = COALESCE(excluded.mac, lan_clients.mac),
+                   source = CASE
+                     WHEN excluded.hostname != excluded.ip THEN excluded.source
+                     ELSE lan_clients.source
+                   END,
+                   last_seen_unix = MAX(lan_clients.last_seen_unix, excluded.last_seen_unix)",
+            )
+            .map_err(|e| RigelError::Runtime(format!("prepare lan_clients upsert failed: {e}")))?;
+        for c in clients {
+            stmt.execute(params![
+                c.ip,
+                c.hostname,
+                c.mac,
+                c.source,
+                c.last_seen_unix as i64,
+            ])
+            .map_err(|e| RigelError::Runtime(format!("lan_clients upsert failed: {e}")))?;
+        }
+    }
+    tx.commit()
+        .map_err(|e| RigelError::Runtime(format!("lan_clients commit failed: {e}")))
+}
+
+fn read_lan_clients(conn: &Connection) -> Result<Vec<LanClientRow>> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT ip, hostname, mac, source, last_seen_unix
+             FROM lan_clients
+             ORDER BY last_seen_unix DESC
+             LIMIT 4096",
+        )
+        .map_err(|e| RigelError::Runtime(format!("prepare lan_clients query failed: {e}")))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(LanClientRow {
+                ip: r.get(0)?,
+                hostname: r.get(1)?,
+                mac: r.get(2)?,
+                source: r.get(3)?,
+                last_seen_unix: r.get::<_, i64>(4)?.max(0) as u64,
+            })
+        })
+        .map_err(|e| RigelError::Runtime(format!("query lan_clients failed: {e}")))?;
+    Ok(rows.flatten().collect())
 }
 
 fn exec_upsert_hourly(conn: &mut Connection, buckets: &[HourlyStatDelta]) -> Result<()> {
@@ -829,6 +905,30 @@ impl StateStore for SqliteStateStore {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(WriteCmd::DeleteTsigKey(name.to_string(), tx))
+            .await
+            .map_err(|_| RigelError::Runtime("state.db writer closed".into()))?;
+        rx.await
+            .map_err(|_| RigelError::Runtime("state.db writer dropped reply".into()))?
+    }
+
+    async fn load_lan_clients(&self) -> Result<Vec<LanClientRow>> {
+        let path = self.db_path.clone();
+        let profile = self.profile;
+        tokio::task::spawn_blocking(move || {
+            let conn = open_ro_conn(&path, profile)?;
+            read_lan_clients(&conn)
+        })
+        .await
+        .map_err(|e| RigelError::Runtime(format!("join error: {e}")))?
+    }
+
+    async fn upsert_lan_clients(&self, clients: &[LanClientRow]) -> Result<()> {
+        if clients.is_empty() {
+            return Ok(());
+        }
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(WriteCmd::UpsertLanClients(clients.to_vec(), tx))
             .await
             .map_err(|_| RigelError::Runtime("state.db writer closed".into()))?;
         rx.await

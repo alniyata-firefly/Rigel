@@ -1,5 +1,6 @@
 pub mod auth_zone;
 pub mod cache;
+pub mod egress_probe;
 pub mod geo_formats;
 pub mod local_dns;
 pub mod log_store;
@@ -20,6 +21,7 @@ use tokio::sync::Semaphore;
 
 use self::auth_zone::AuthZoneHub;
 use self::cache::CacheResource;
+use self::egress_probe::EgressProbeResource;
 use self::local_dns::LocalDnsResource;
 use self::log_store::LogStoreResource;
 use self::optimizer::OptimizerResource;
@@ -30,6 +32,9 @@ use self::upstreams::{QueryNodeHealth, UpstreamGroupResource};
 /// Central container owning all Layer-1 global resources and per-Query-node health trackers.
 pub struct ResourceHub {
     pub upstreams: HashMap<String, Arc<UpstreamGroupResource>>,
+    pub egress_probes: HashMap<String, Arc<EgressProbeResource>>,
+    /// Prebuilt `(upstream_id, probe_id)` clones for `Query` nodes with `apply_probe_egress_binding == true`.
+    pub probe_bound_upstreams: HashMap<(String, String), Arc<UpstreamGroupResource>>,
     pub domain_sets: HashMap<String, Arc<DomainSetResource>>,
     pub ip_sets: HashMap<String, Arc<IpSetResource>>,
     pub adblocks: HashMap<String, Arc<AdBlockResource>>,
@@ -58,6 +63,78 @@ impl ResourceHub {
                     stash,
                 )?),
             );
+        }
+
+        let mut egress_probes = HashMap::new();
+        for ep in &cfg.resources.egress_probes {
+            egress_probes.insert(ep.id.clone(), Arc::new(EgressProbeResource::build(ep, stash)?));
+        }
+
+        // Prebuild egress-bound upstream group clones for Query nodes with `apply_probe_egress_binding == true`.
+        let mut probe_bound_upstreams = HashMap::new();
+        let upstream_cfg_map: HashMap<&str, &rigel_core::UpstreamGroupConfig> = cfg
+            .resources
+            .upstreams
+            .iter()
+            .map(|u| (u.id.as_str(), u))
+            .collect();
+        for wf in &cfg.workflows {
+            for node in &wf.nodes {
+                if let NodeConfig::Query {
+                    upstreams: refs,
+                    egress_probe_ids,
+                    apply_probe_egress_binding: true,
+                    ..
+                } = &node.config
+                {
+                    for pid in egress_probe_ids {
+                        let Some(probe) = egress_probes.get(pid) else {
+                            continue;
+                        };
+                        for uref in refs {
+                            let key = (uref.upstream_id.clone(), pid.clone());
+                            if probe_bound_upstreams.contains_key(&key) {
+                                continue;
+                            }
+                            let Some(base_cfg) = upstream_cfg_map.get(uref.upstream_id.as_str()) else {
+                                continue;
+                            };
+                            let mut cloned = (*base_cfg).clone();
+                            for srv in &mut cloned.servers {
+                                if probe.spec.dscp.is_some() {
+                                    srv.dscp = probe.spec.dscp;
+                                }
+                                if probe.spec.so_mark.is_some() {
+                                    srv.so_mark = probe.spec.so_mark;
+                                }
+                                if probe.spec.bind_interface.is_some() {
+                                    srv.bind_interface = probe.spec.bind_interface.clone();
+                                }
+                                if probe.spec.bind_ip.is_some() {
+                                    srv.bind_ip = probe.spec.bind_ip.clone();
+                                }
+                                if probe.spec.bind_ip_v6.is_some() {
+                                    srv.bind_ip_v6 = probe.spec.bind_ip_v6.clone();
+                                }
+                                // Let the global probe supply ECS instead of duplicated per-slot probes.
+                                srv.ecs = None;
+                                srv.ecs_v4 = None;
+                                srv.ecs_v6 = None;
+                                srv.ecs_probe_url = None;
+                                srv.ecs_probe_urls_v4.clear();
+                                srv.ecs_probe_urls_v6.clear();
+                            }
+                            let built = UpstreamGroupResource::build(
+                                &cloned,
+                                &cfg.server,
+                                global_sem.clone(),
+                                &ReloadStash::default(),
+                            )?;
+                            probe_bound_upstreams.insert(key, Arc::new(built));
+                        }
+                    }
+                }
+            }
         }
 
         let mut domain_sets = HashMap::new();
@@ -100,11 +177,15 @@ impl ResourceHub {
             log_stores.insert(l.id.clone(), Arc::new(LogStoreResource::build(l, stash)));
         }
 
-        // Share primary SQLite StateStore with dynamic domain sets & authoritative zones.
+        // Share primary SQLite StateStore with dynamic domain sets, local_dns & authoritative zones.
         let primary_state_store = log_stores.values().find_map(|ls| ls.state_store());
         if let Some(ref state_store) = primary_state_store {
             for ds in domain_sets.values() {
                 ds.attach_state_store(state_store.clone());
+            }
+            let trait_store: Arc<dyn rigel_storage::StateStore> = state_store.clone();
+            for ld in local_dns.values() {
+                ld.attach_state_store(trait_store.clone());
             }
         }
         let auth_zones = Arc::new(AuthZoneHub::new(
@@ -187,6 +268,8 @@ impl ResourceHub {
 
         Ok(Self {
             upstreams,
+            egress_probes,
+            probe_bound_upstreams,
             domain_sets,
             ip_sets,
             adblocks,
@@ -203,7 +286,13 @@ impl ResourceHub {
     pub async fn start_all(&self, stats: Arc<ServerStats>) -> Result<()> {
         self.auth_zones.reload_from_store().await?;
         self.auth_zones.start_background();
+        for ep in self.egress_probes.values() {
+            ep.start_background();
+        }
         for u in self.upstreams.values() {
+            u.start_background();
+        }
+        for u in self.probe_bound_upstreams.values() {
             u.start_background();
         }
         for d in self.domain_sets.values() {
@@ -217,6 +306,7 @@ impl ResourceHub {
             a.start_background();
         }
         for l in self.local_dns.values() {
+            l.restore_from_state_store().await;
             l.start_background();
         }
         for c in self.caches.values() {
@@ -248,6 +338,7 @@ impl ResourceHub {
         }
         for l in self.local_dns.values() {
             l.stop_background();
+            l.flush_to_state_store().await;
         }
         for a in self.adblocks.values() {
             a.stop_background();
@@ -258,8 +349,14 @@ impl ResourceHub {
         for d in self.domain_sets.values() {
             d.stop_background();
         }
+        for u in self.probe_bound_upstreams.values() {
+            u.stop_background();
+        }
         for u in self.upstreams.values() {
             u.stop_background();
+        }
+        for ep in self.egress_probes.values() {
+            ep.stop_background();
         }
     }
 
@@ -273,6 +370,9 @@ impl ResourceHub {
         }
         for (id, u) in &self.upstreams {
             stash.dynamic_ecs.insert(id.clone(), u.export_dynamic_ecs());
+        }
+        for (id, ep) in &self.egress_probes {
+            stash.egress_probes.insert(id.clone(), ep.export_stash());
         }
         for (id, ls) in &self.log_stores {
             stash.audit_tails.insert(id.clone(), ls.export_stash());
