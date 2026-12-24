@@ -48,8 +48,13 @@ jobs:
         include:
           - runner: ubuntu-24.04
             target_name: rigel-linux-amd64
+            rustflags: "-C target-cpu=x86-64-v2"
+          - runner: ubuntu-24.04
+            target_name: rigel-linux-amd64-v3
+            rustflags: "-C target-cpu=x86-64-v3"
           - runner: ubuntu-24.04-arm
             target_name: rigel-linux-arm64
+            rustflags: ""
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repository
@@ -70,8 +75,12 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "release-${{ matrix.target_name }}"
 
       - name: Build release binary
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo build --release --locked
 
       - name: Package release archive

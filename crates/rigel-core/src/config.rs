@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use crate::context::Protocol;
 use crate::error::{Result, RigelError};
 
-pub const CONFIG_SCHEMA_VERSION: &str = "0.3.0";
+pub const CONFIG_SCHEMA_VERSION: &str = "0.4.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RigelConfig {
