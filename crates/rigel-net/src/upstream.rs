@@ -1738,7 +1738,7 @@ fn resolve_all_via_bootstrap_sync(
     port: u16,
     bootstrap_dns: &[String],
 ) -> Option<(Vec<SocketAddr>, u64)> {
-    let qname = rigel_proto::Name::from_ascii(host).ok()?;
+    let qname = rigel_proto::parse_fqdn(host).ok()?;
     let mut addrs = Vec::new();
     let mut min_ttl = 3600u64;
 
@@ -1809,6 +1809,7 @@ pub async fn probe_http_egress_ip(
     bind_interface: Option<&str>,
     bind_ip: Option<&str>,
     bind_ip_v6: Option<&str>,
+    bootstrap_dns: &[String],
 ) -> std::result::Result<IpAddr, String> {
     let parsed = Url::parse(url_str.trim()).map_err(|e| format!("invalid probe URL: {e}"))?;
     let is_https = match parsed.scheme() {
@@ -1838,22 +1839,40 @@ pub async fn probe_http_egress_ip(
         }
         SocketAddr::new(ip, port)
     } else {
-        let lookup = tokio::time::timeout(
-            Duration::from_secs(3),
-            tokio::net::lookup_host((host.as_str(), port)),
-        )
-        .await
-        .map_err(|_| "probe host DNS resolve timeout".to_string())?
-        .map_err(|e| format!("probe host resolve failed: {e}"))?;
-        lookup
-            .into_iter()
-            .find(|sa| sa.is_ipv6() == want_v6)
-            .ok_or_else(|| {
-                format!(
-                    "probe host '{host}' has no {} address",
-                    if want_v6 { "IPv6" } else { "IPv4" }
+        let mut resolved: Option<SocketAddr> = None;
+        if !bootstrap_dns.is_empty() {
+            let h = host.clone();
+            let bs = bootstrap_dns.to_vec();
+            if let Ok(Ok(Some((addrs, _)))) = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::task::spawn_blocking(move || resolve_all_via_bootstrap_sync(&h, port, &bs)),
+            )
+            .await
+            {
+                resolved = addrs.into_iter().find(|sa| sa.is_ipv6() == want_v6);
+            }
+        }
+        match resolved {
+            Some(sa) => sa,
+            None => {
+                let lookup = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    tokio::net::lookup_host((host.as_str(), port)),
                 )
-            })?
+                .await
+                .map_err(|_| "probe host DNS resolve timeout".to_string())?
+                .map_err(|e| format!("probe host resolve failed: {e}"))?;
+                lookup
+                    .into_iter()
+                    .find(|sa| sa.is_ipv6() == want_v6)
+                    .ok_or_else(|| {
+                        format!(
+                            "probe host '{host}' has no {} address",
+                            if want_v6 { "IPv6" } else { "IPv4" }
+                        )
+                    })?
+            }
+        }
     };
 
     let egress = EgressOpts {

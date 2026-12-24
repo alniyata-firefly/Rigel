@@ -63,6 +63,7 @@ struct LiveProbeState {
 pub struct EgressProbeResource {
     pub id: String,
     pub spec: EgressProbeConfig,
+    bootstrap_dns: Vec<String>,
     fallback_v4: Option<ClientSubnet>,
     fallback_v6: Option<ClientSubnet>,
     live: RwLock<LiveProbeState>,
@@ -96,7 +97,11 @@ fn parse_cidr_or_ip(raw: &str, default_prefix: u8, want_v6: bool) -> Result<Clie
 }
 
 impl EgressProbeResource {
-    pub fn build(cfg: &EgressProbeConfig, stash: &ReloadStash) -> Result<Self> {
+    pub fn build(
+        cfg: &EgressProbeConfig,
+        bootstrap_dns: &[String],
+        stash: &ReloadStash,
+    ) -> Result<Self> {
         if let Some(d) = cfg.dscp
             && d > 63
         {
@@ -181,6 +186,7 @@ impl EgressProbeResource {
         Ok(Self {
             id: cfg.id.clone(),
             spec: cfg.clone(),
+            bootstrap_dns: bootstrap_dns.to_vec(),
             fallback_v4,
             fallback_v6,
             live: RwLock::new(LiveProbeState {
@@ -404,6 +410,7 @@ impl EgressProbeResource {
                     self.spec.bind_interface.as_deref(),
                     self.spec.bind_ip.as_deref(),
                     self.spec.bind_ip_v6.as_deref(),
+                    &self.bootstrap_dns,
                 )
                 .await
             };

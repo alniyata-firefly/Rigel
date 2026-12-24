@@ -1418,6 +1418,7 @@ async fn probe_egress_target(
         slot.spec.bind_interface.as_deref(),
         slot.spec.bind_ip.as_deref(),
         slot.spec.bind_ip_v6.as_deref(),
+        &[],
     )
     .await
 }

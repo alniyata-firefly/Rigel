@@ -67,7 +67,14 @@ impl ResourceHub {
 
         let mut egress_probes = HashMap::new();
         for ep in &cfg.resources.egress_probes {
-            egress_probes.insert(ep.id.clone(), Arc::new(EgressProbeResource::build(ep, stash)?));
+            egress_probes.insert(
+                ep.id.clone(),
+                Arc::new(EgressProbeResource::build(
+                    ep,
+                    &cfg.server.bootstrap_dns,
+                    stash,
+                )?),
+            );
         }
 
         // Prebuild egress-bound upstream group clones for Query nodes with `apply_probe_egress_binding == true`.
