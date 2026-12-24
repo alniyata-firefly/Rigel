@@ -130,12 +130,17 @@ impl RateLimitResource {
         let allowlist = IpPrefixTable::parse_strs(&cfg.allowlist).map_err(|e| {
             RigelError::Config(format!("rate_limit '{}' allowlist: {e}", cfg.id))
         })?;
-        let qps = cfg.qps.max(1) as f64;
-        let burst = cfg.burst.max(cfg.qps).max(1) as f64;
-        let rps = cfg.responses_per_second.max(1) as f64;
-        let nxdomains_ps = cfg.nxdomains_per_second.unwrap_or(cfg.responses_per_second).max(1) as f64;
-        let errors_ps = cfg.errors_per_second.unwrap_or(cfg.responses_per_second).max(1) as f64;
-        let nodata_ps = cfg.nodata_per_second.unwrap_or(cfg.responses_per_second).max(1) as f64;
+        // 0 means unlimited for QPS and RRL per-class rates.
+        let qps = cfg.qps as f64;
+        let burst = if cfg.qps == 0 {
+            0.0
+        } else {
+            cfg.burst.max(cfg.qps).max(1) as f64
+        };
+        let rps = cfg.responses_per_second as f64;
+        let nxdomains_ps = cfg.nxdomains_per_second.unwrap_or(cfg.responses_per_second) as f64;
+        let errors_ps = cfg.errors_per_second.unwrap_or(cfg.responses_per_second) as f64;
+        let nodata_ps = cfg.nodata_per_second.unwrap_or(cfg.responses_per_second) as f64;
         let window_secs = cfg.window_secs.clamp(1, 60) as f64;
         let max_buckets = cfg.max_buckets.clamp(64, 1_000_000);
         let per_shard_cap = (max_buckets / SHARDS).max(16);
@@ -177,6 +182,9 @@ impl RateLimitResource {
 
         match self.mode {
             RateLimitMode::IngressQps => {
+                if self.qps <= 0.0 {
+                    return RateLimitDecision::Pass;
+                }
                 let key = RlKey {
                     subnet,
                     scope: String::new(),
@@ -218,6 +226,9 @@ impl RateLimitResource {
                     }
                     _ => ("err", self.errors_ps),
                 };
+                if rate <= 0.0 {
+                    return RateLimitDecision::Pass;
+                }
                 let qname = ctx.qname_normalized();
                 let scope = format!("{cls}:{qname}");
                 let key = RlKey { subnet, scope };
@@ -351,5 +362,47 @@ mod tests {
         assert_eq!(rl.evaluate(&mut make_ctx("2001:db8:abcd:1::1", Protocol::Tcp)), RateLimitDecision::Pass);
         // Allowlist bypasses RRL.
         assert_eq!(rl.evaluate(&mut make_ctx("10.1.2.3", Protocol::Udp)), RateLimitDecision::Pass);
+    }
+
+    #[test]
+    fn rate_limit_zero_means_unlimited() {
+        let mut cfg = RateLimitConfig {
+            id: "rl_zero".into(),
+            name: String::new(),
+            mode: RateLimitMode::IngressQps,
+            qps: 0,
+            burst: 0,
+            responses_per_second: 0,
+            nxdomains_per_second: Some(0),
+            errors_per_second: Some(0),
+            nodata_per_second: Some(0),
+            window_secs: 5,
+            v4_prefix: 24,
+            v6_prefix: 64,
+            slip: 0,
+            max_buckets: 1024,
+            allowlist: vec![],
+        };
+        let make_ctx = || {
+            let mut req = Message::new();
+            req.add_query(Query::query(parse_fqdn("a.example").unwrap(), RecordType::A));
+            let mut ctx = QueryContext::new(
+                IngressMeta::simple("udp0", SocketAddr::from(([198, 51, 100, 9], 53000)), Protocol::Udp),
+                req.clone(),
+            );
+            ctx.set_response(rigel_proto::make_response(&req, ResponseCode::NoError));
+            ctx
+        };
+
+        let rl_qps = RateLimitResource::build(&cfg).unwrap();
+        for _ in 0..50 {
+            assert_eq!(rl_qps.evaluate(&mut make_ctx()), RateLimitDecision::Pass);
+        }
+
+        cfg.mode = RateLimitMode::UdpRrl;
+        let rl_rrl = RateLimitResource::build(&cfg).unwrap();
+        for _ in 0..50 {
+            assert_eq!(rl_rrl.evaluate(&mut make_ctx()), RateLimitDecision::Pass);
+        }
     }
 }

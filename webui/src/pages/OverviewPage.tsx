@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Space, Table, Tag } from 'antd';
 import {
   Activity,
@@ -11,6 +11,7 @@ import {
   Timer,
   Users,
 } from 'lucide-react';
+import { api } from '../lib/api';
 import type {
   OverviewResponse,
   RigelConfig,
@@ -90,11 +91,17 @@ function KpiSparkline({
   );
 }
 
-function formatBucketLabel(unix: number, mode: '60m' | '24h'): string {
+type TrendRange = '1h' | '24h' | '7d' | '30d';
+
+function formatBucketLabel(unix: number, mode: TrendRange): string {
   const d = new Date(unix * 1000);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
   const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  return mode === '60m' ? `${hh}:${mm}` : `${hh}:00`;
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  if (mode === '1h') return `${hh}:${mi}`;
+  if (mode === '24h') return `${hh}:00`;
+  return `${mm}-${dd}`;
 }
 
 function MainTrendChart({
@@ -103,8 +110,8 @@ function MainTrendChart({
   onChangeRange,
 }: {
   series: TimeSeriesPoint[];
-  range: '60m' | '24h';
-  onChangeRange: (r: '60m' | '24h') => void;
+  range: TrendRange;
+  onChangeRange: (r: TrendRange) => void;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const w = 960;
@@ -193,20 +200,23 @@ function MainTrendChart({
             </span>
           </Space>
           <div className="pill-group">
-            <button
-              type="button"
-              className={`filter-pill ${range === '60m' ? 'active' : ''}`}
-              onClick={() => onChangeRange('60m')}
-            >
-              近 1 小时
-            </button>
-            <button
-              type="button"
-              className={`filter-pill ${range === '24h' ? 'active' : ''}`}
-              onClick={() => onChangeRange('24h')}
-            >
-              近 24 小时
-            </button>
+            {(
+              [
+                ['1h', '近 1 小时'],
+                ['24h', '近 24 小时'],
+                ['7d', '近 7 天'],
+                ['30d', '近 30 天'],
+              ] as const
+            ).map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                className={`filter-pill ${range === k ? 'active' : ''}`}
+                onClick={() => onChangeRange(k)}
+              >
+                {label}
+              </button>
+            ))}
           </div>
         </div>
       </div>
@@ -250,7 +260,7 @@ function MainTrendChart({
           })}
 
           {series.map((p, i) => {
-            const step = range === '60m' ? 10 : 4;
+            const step = range === '1h' ? 10 : range === '24h' ? 4 : range === '30d' ? 5 : 1;
             if (i % step !== 0 && i !== series.length - 1) return null;
             const x = padL + (series.length > 1 ? (i / (series.length - 1)) * chartW : chartW);
             return (
@@ -375,18 +385,39 @@ function DistributionCard({
 }
 
 export default function OverviewPage({ overview, config }: Props) {
-  const [range, setRange] = useState<'60m' | '24h'>('60m');
+  const [range, setRange] = useState<TrendRange>('1h');
+  const [remoteSeries, setRemoteSeries] = useState<TimeSeriesPoint[] | null>(null);
 
   const stats = overview?.stats;
   const totalQueries = stats?.total_queries ?? 0;
   const cacheHitRate = totalQueries > 0 ? (stats?.cache_hits ?? 0) / totalQueries : 0;
   const blockRate = totalQueries > 0 ? (stats?.blocked_total ?? 0) / totalQueries : 0;
 
+  useEffect(() => {
+    if (range === '1h' || range === '24h') {
+      setRemoteSeries(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .timeseries(range)
+      .then((res) => {
+        if (!cancelled) setRemoteSeries(res.points);
+      })
+      .catch(() => {
+        if (!cancelled) setRemoteSeries([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [range]);
+
   const series = useMemo(() => {
+    if (range === '7d' || range === '30d') return remoteSeries ?? [];
     const ts = stats?.timeseries;
     if (!ts) return [];
-    return range === '60m' ? ts.minutely_60m : ts.hourly_24h;
-  }, [stats, range]);
+    return range === '1h' ? ts.minutely_60m : ts.hourly_24h;
+  }, [stats, range, remoteSeries]);
 
   const totalCacheEntries = useMemo(() => {
     const list = overview?.resources.caches ?? [];

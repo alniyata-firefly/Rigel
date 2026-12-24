@@ -322,9 +322,14 @@ pub fn validate_config_graph(cfg: &RigelConfig) -> Result<ValidationReport> {
 
         // Collect helpful non-fatal dangling-port warnings.
         for node in &wf.nodes {
+            let has_inline_backup = matches!(
+                &node.config,
+                NodeConfig::Query { backup_upstreams, .. } if !backup_upstreams.is_empty()
+            );
             for port in node.config.valid_out_ports() {
                 if !used_ports.contains(&(node.id.as_str(), port.as_str()))
                     && !(node.config.type_str() == "query" && port == "error")
+                    && !(has_inline_backup && port == "degraded")
                 {
                     warnings.push(format!(
                         "工作流 '{}' 节点 '{}' 的出口 '{}' 未连线",

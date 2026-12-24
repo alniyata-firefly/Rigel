@@ -350,8 +350,8 @@ export default function SystemPage({
                     }
                     options={[
                       { value: 'refuse', label: '拒绝并返回 REFUSED' },
-                      { value: 'udp_tc', label: 'UDP 返回 TC=1 强制切 TCP' },
-                      { value: 'allow', label: '允许通过（出站走 TCP）' },
+                      { value: 'udp_tc', label: 'UDP 返回 TC=1' },
+                      { value: 'allow', label: '允许通过' },
                     ]}
                   />
                 </div>
@@ -417,7 +417,7 @@ export default function SystemPage({
                 </Space>
                 <div>
                   <div style={{ fontSize: 12.5, color: 'var(--muted)', marginBottom: 4 }}>
-                    Bootstrap DNS（用于解析域名形式加密上游）
+                    Bootstrap DNS
                   </div>
                   <Select
                     mode="tags"
@@ -446,7 +446,7 @@ export default function SystemPage({
                 </div>
                 <div>
                   <div style={{ fontSize: 12.5, color: 'var(--muted)', marginBottom: 4 }}>
-                    管理接口允许的 CORS 跨域来源（留空仅允许同源）
+                    CORS 允许来源
                   </div>
                   <Select
                     mode="tags"
@@ -565,7 +565,7 @@ export default function SystemPage({
                       value={newTokenScope}
                       onChange={setNewTokenScope}
                       options={[
-                        { value: 'metrics_readonly', label: '只读监控 (/metrics & /summary)' },
+                        { value: 'metrics_readonly', label: '只读监控' },
                         { value: 'admin', label: '完整管理权限' },
                       ]}
                     />
@@ -594,7 +594,7 @@ export default function SystemPage({
                     >
                       <div>
                         <div style={{ fontSize: 12, color: 'var(--success)', fontWeight: 600 }}>
-                          新令牌仅完整显示一次，请立即复制保存：
+                          新令牌（仅显示一次）：
                         </div>
                         <div className="mono" style={{ marginTop: 4 }}>
                           {createdToken}
@@ -828,7 +828,7 @@ export default function SystemPage({
                 />
                 <Select
                   mode="tags"
-                  placeholder="受信任反向代理 CIDR（用于解析真实客户端 IP）"
+                  placeholder="受信任反向代理网段"
                   value={listenerModal.editing.trusted_proxies ?? []}
                   onChange={(vals) =>
                     setListenerModal({
@@ -842,7 +842,7 @@ export default function SystemPage({
             <Space wrap>
               {listenerModal.editing.protocol === 'udp' && (
                 <InputNumber
-                  addonBefore="UDP 工作线程（0 为自动）"
+                  addonBefore="UDP 工作线程"
                   min={0}
                   max={64}
                   value={listenerModal.editing.udp_workers ?? 0}

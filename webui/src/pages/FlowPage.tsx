@@ -106,9 +106,9 @@ const PROTOCOL_OPTIONS = [
 const RCODE_OPTIONS = ['NOERROR', 'NXDOMAIN', 'SERVFAIL', 'REFUSED', 'FORMERR', 'NOTIMP'];
 const IP_CLASS_OPTIONS = [
   { value: 'global', label: '公网单播' },
-  { value: 'private', label: '局域网私网 (RFC 1918 / ULA)' },
+  { value: 'private', label: '局域网私网' },
   { value: 'loopback', label: '本机回环' },
-  { value: 'cgnat', label: '运营商级 NAT (CGNAT)' },
+  { value: 'cgnat', label: 'CGNAT' },
   { value: 'link_local', label: '链路本地地址' },
   { value: 'multicast', label: '组播地址' },
   { value: 'unspecified', label: '未指定 / 黑洞地址' },
@@ -436,7 +436,7 @@ function RegexTester({ pattern }: { pattern: string }) {
             size="small"
             value={sample}
             onChange={(e) => setSample(e.target.value)}
-            placeholder="即时测试正则（输入样例域名或文本）"
+            placeholder="输入样例测试正则"
           />
           {check.matched !== null && (
             <Tag color={check.matched ? 'green' : 'default'} style={{ margin: 0 }}>
@@ -850,7 +850,7 @@ function ConditionEditor({
             size="small"
             mode="multiple"
             style={{ width: '100%' }}
-            placeholder="生效星期（留空为每天）"
+            placeholder="生效星期"
             value={days}
             onChange={(vals) => onChange({ ...expr, extra: vals.join(',') || null })}
             options={WEEKDAY_OPTIONS}
@@ -2120,7 +2120,7 @@ export default function FlowPage({
             {selectedNode.config.type === 'switch' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontWeight: 550 }}>条件分支（自上而下依次匹配）</span>
+                  <span style={{ fontWeight: 550 }}>条件分支</span>
                   <Button
                     size="small"
                     className="rigel-btn"
@@ -2344,7 +2344,7 @@ export default function FlowPage({
                   />
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span>丢弃已有响应（重新查询）</span>
+                  <span>丢弃已有响应</span>
                   <Switch
                     checked={Boolean(selectedNode.config.drop_resp)}
                     onChange={(v) =>
@@ -2594,7 +2594,7 @@ export default function FlowPage({
           />
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <Switch checked={newWfSubflow} onChange={setNewWfSubflow} />
-            <span>设为子流程（供报文处理节点复用调用）</span>
+            <span>设为子流程</span>
           </div>
         </div>
       </Modal>

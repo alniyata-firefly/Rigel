@@ -122,7 +122,7 @@ export default function AuthGate({
           <div style={{ textAlign: 'center' }}>
             <h1 style={{ fontSize: 22, letterSpacing: '-0.4px' }}>Rigel</h1>
             <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 2 }}>
-              {setupRequired ? '首次部署初始化管理员账户' : '管理控制台登录'}
+              {setupRequired ? '创建管理员账户' : '管理控制台登录'}
             </div>
           </div>
         </div>
@@ -139,7 +139,7 @@ export default function AuthGate({
           <Input.Password
             size="large"
             prefix={<Lock size={15} strokeWidth={1.75} style={{ color: 'var(--faint)' }} />}
-            placeholder={setupRequired ? '设置密码（至少 6 位）' : '输入密码'}
+            placeholder={setupRequired ? '设置密码' : '输入密码'}
             autoComplete={setupRequired ? 'new-password' : 'current-password'}
             value={password}
             onChange={(e) => setPassword(e.target.value)}
@@ -177,7 +177,7 @@ export default function AuthGate({
           className="rigel-btn rigel-btn-primary"
           style={{ width: '100%', height: 40, fontSize: 14 }}
         >
-          {setupRequired ? '完成初始化并进入控制台' : '登录'}
+          {setupRequired ? '创建账户' : '登录'}
         </Button>
 
         <div

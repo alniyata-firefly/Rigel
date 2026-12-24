@@ -154,6 +154,7 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
         .route("/auth/tokens", get(auth_list_tokens).post(auth_create_token))
         .route("/auth/tokens/{id}", delete(auth_delete_token))
         .route("/overview", get(overview))
+        .route("/stats/timeseries", get(stats_timeseries))
         .route("/summary", get(summary))
         .route("/schema", get(schema_catalog))
         .route("/config", get(get_config).put(put_config))
@@ -854,6 +855,42 @@ async fn overview(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value>
         "stats": stats,
         "listeners": state.listeners.snapshots().await,
         "resources": resources,
+    }))
+}
+
+#[derive(Deserialize)]
+struct TimeSeriesQuery {
+    #[serde(default = "default_ts_range")]
+    range: String,
+}
+fn default_ts_range() -> String {
+    "24h".into()
+}
+
+async fn stats_timeseries(
+    State(state): State<Arc<ApiState>>,
+    AxumQuery(q): AxumQuery<TimeSeriesQuery>,
+) -> Json<serde_json::Value> {
+    let rt = state.manager.current();
+    let range = q.range.trim().to_ascii_lowercase();
+    let points = match range.as_str() {
+        "1h" | "60m" => rt.stats.snapshot().timeseries.minutely_60m,
+        "24h" => rt.stats.snapshot().timeseries.hourly_24h,
+        "7d" | "30d" => {
+            let days = if range == "30d" { 30 } else { 7 };
+            if let Some(engine) = engine_ref(&rt)
+                && let Some(store) = engine.resources.log_stores.values().next().cloned()
+            {
+                store.query_daily_timeseries(days).await
+            } else {
+                Vec::new()
+            }
+        }
+        _ => rt.stats.snapshot().timeseries.hourly_24h,
+    };
+    Json(serde_json::json!({
+        "range": range,
+        "points": points,
     }))
 }
 

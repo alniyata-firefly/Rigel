@@ -742,6 +742,10 @@ export const api = {
       method: 'DELETE',
     }),
   overview: () => requestJson<OverviewResponse>('/api/overview'),
+  timeseries: (range: '1h' | '24h' | '7d' | '30d') =>
+    requestJson<{ range: string; points: TimeSeriesPoint[] }>(
+      `/api/stats/timeseries?range=${encodeURIComponent(range)}`,
+    ),
   summary: () => requestJson<Record<string, unknown>>('/api/summary'),
   schema: () => requestJson<SchemaCatalog>('/api/schema'),
   getConfig: () => requestJson<ConfigResponse>('/api/config'),

@@ -257,6 +257,17 @@ impl LogStoreResource {
         self.sse_tx.subscribe()
     }
 
+    /// Query daily aggregated time-series buckets from SQLite WAL for 7d / 30d overview charts.
+    pub async fn query_daily_timeseries(&self, days: u32) -> Vec<TimeSeriesPoint> {
+        let count = days.clamp(1, 90) as usize;
+        let Some(path) = self.sqlite_path.clone().filter(|s| !s.trim().is_empty()) else {
+            return build_empty_daily_series(count);
+        };
+        tokio::task::spawn_blocking(move || query_sqlite_daily_timeseries(&path, count))
+            .await
+            .unwrap_or_else(|_| build_empty_daily_series(count))
+    }
+
     pub async fn query_records(&self, filter: RecordQueryFilter) -> RecordQueryPage {
         if filter.source.eq_ignore_ascii_case("sqlite")
             && let Some(path) = self.sqlite_path.clone().filter(|s| !s.trim().is_empty())
@@ -1141,4 +1152,77 @@ async fn flush_remote(
     }
     dropped.fetch_add(batch.len() as u64, Ordering::Relaxed);
     batch.clear();
+}
+
+fn build_empty_daily_series(days: usize) -> Vec<TimeSeriesPoint> {
+    let today_secs = (Utc::now().timestamp().max(0) as u64 / 86400) * 86400;
+    let start = today_secs.saturating_sub(86400 * (days.saturating_sub(1) as u64));
+    (0..days)
+        .map(|i| TimeSeriesPoint {
+            bucket_unix: start + 86400 * (i as u64),
+            total: 0,
+            cache_hits: 0,
+            blocked: 0,
+            errors: 0,
+            avg_latency_ms: 0.0,
+        })
+        .collect()
+}
+
+fn query_sqlite_daily_timeseries(path: &str, days: usize) -> Vec<TimeSeriesPoint> {
+    let mut base = build_empty_daily_series(days);
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return base;
+    };
+    let since = (Utc::now() - chrono::Duration::days(days as i64))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut by_day: HashMap<u64, TimeSeriesPoint> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT substr(ts, 1, 10) AS dy,
+                COUNT(*),
+                IFNULL(SUM(cache_hit), 0),
+                IFNULL(SUM(blocked), 0),
+                IFNULL(SUM(CASE WHEN rcode='SERVFAIL' THEN 1 ELSE 0 END), 0),
+                IFNULL(AVG(latency_ms), 0.0)
+         FROM query_logs
+         WHERE ts >= ?1
+         GROUP BY dy
+         ORDER BY dy ASC",
+    ) && let Ok(rows) = stmt.query_map([&since], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)? as u64,
+            r.get::<_, i64>(2)? as u64,
+            r.get::<_, i64>(3)? as u64,
+            r.get::<_, i64>(4)? as u64,
+            r.get::<_, f64>(5)?,
+        ))
+    }) {
+        for (dy, total, cache_hits, blocked, errors, avg_ms) in rows.flatten() {
+            let iso = format!("{dy}T00:00:00Z");
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&iso) {
+                let bucket_unix = dt.timestamp().max(0) as u64;
+                by_day.insert(
+                    bucket_unix,
+                    TimeSeriesPoint {
+                        bucket_unix,
+                        total,
+                        cache_hits,
+                        blocked,
+                        errors,
+                        avg_latency_ms: (avg_ms * 100.0).round() / 100.0,
+                    },
+                );
+            }
+        }
+    }
+    for pt in &mut base {
+        if let Some(found) = by_day.get(&pt.bucket_unix) {
+            *pt = found.clone();
+        }
+    }
+    base
 }

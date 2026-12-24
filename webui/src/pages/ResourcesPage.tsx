@@ -1446,18 +1446,23 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                         r.mode === 'udp_rrl' ? (
                           <div className="numeric" style={{ fontSize: 12.5 }}>
                             <div>
-                              IPv4 /{r.v4_prefix} · IPv6 /{r.v6_prefix} · 上限{' '}
-                              {formatCount(r.responses_per_second)} 次/秒（统计窗口{' '}
-                              {formatDuration(r.window_secs)}）
+                              IPv4 /{r.v4_prefix} · IPv6 /{r.v6_prefix} ·{' '}
+                              {r.responses_per_second === 0
+                                ? '不限速'
+                                : `上限 ${formatCount(r.responses_per_second)} 次/秒 · 统计窗口 ${formatDuration(r.window_secs)}`}
                             </div>
-                            <div style={{ color: 'var(--faint)', fontSize: 12 }}>
-                              {rrlSlipLabel(r.slip)}
-                            </div>
+                            {r.responses_per_second > 0 && (
+                              <div style={{ color: 'var(--faint)', fontSize: 12 }}>
+                                {rrlSlipLabel(r.slip)}
+                              </div>
+                            )}
                           </div>
                         ) : (
                           <span className="numeric" style={{ fontSize: 12.5 }}>
-                            IPv4 /{r.v4_prefix} · IPv6 /{r.v6_prefix} · 上限 {formatCount(r.qps)}{' '}
-                            次/秒（突发令牌 {formatCount(r.burst)}）
+                            IPv4 /{r.v4_prefix} · IPv6 /{r.v6_prefix} ·{' '}
+                            {r.qps === 0
+                              ? '不限速'
+                              : `上限 ${formatCount(r.qps)} 次/秒 · 突发令牌 ${formatCount(r.burst)}`}
                           </span>
                         ),
                     },
@@ -1642,7 +1647,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   <Input
                     size="small"
                     style={{ width: 215 }}
-                    placeholder="出站代理（socks5:// 或 http://）"
+                    placeholder="出站代理地址"
                     value={srv.proxy ?? ''}
                     onChange={(e) => {
                       const next = [...upModal.editing!.servers];
@@ -1677,7 +1682,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   <Input
                     size="small"
                     style={{ width: 200 }}
-                    placeholder="静态 ECS 子网（如 1.2.3.0/24）"
+                    placeholder="静态 ECS 子网"
                     value={srv.ecs ?? ''}
                     onChange={(e) => {
                       const next = [...upModal.editing!.servers];
@@ -1688,7 +1693,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   <Input
                     size="small"
                     style={{ width: 295 }}
-                    placeholder="出口 IP 探测 URL（自动生成动态 ECS）"
+                    placeholder="出口 IP 探测 URL"
                     value={srv.ecs_probe_url ?? ''}
                     onChange={(e) => {
                       const next = [...upModal.editing!.servers];
@@ -1732,7 +1737,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
             />
             <div>
               <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>
-                自定义 AdGuard 规则（每行一条，支持 ||domain^、@@放行、$dnsrewrite=）
+                自定义规则
               </div>
               <Input.TextArea
                 rows={5}
@@ -1804,7 +1809,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
               <>
                 <Input.TextArea
                   rows={5}
-                  placeholder="每行一条规则，如 domain:qq.com / full:a.com / regexp:^api-"
+                  placeholder="每行一条规则"
                   value={dsModal.editing.rules.join('\n')}
                   onChange={(e) =>
                     setDsModal({
@@ -1884,7 +1889,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
             />
             <Input.TextArea
               rows={4}
-              placeholder="CIDR 网段（每行一条，支持 IPv4 与 IPv6）"
+              placeholder="每行一条 IPv4 / IPv6 网段"
               value={ipModal.editing.cidrs.join('\n')}
               onChange={(e) =>
                 setIpModal({
@@ -2037,7 +2042,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
 
             <Select
               mode="tags"
-              placeholder="DHCP 租约文件路径（如 /var/lib/misc/dnsmasq.leases）"
+              placeholder="DHCP 租约文件路径"
               value={localModal.editing.dhcp_leases_files}
               onChange={(vals) =>
                 setLocalModal({
@@ -2048,7 +2053,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
             />
 
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ fontWeight: 550 }}>自定义解析记录（支持通配符 *.lan 与全记录类型）</span>
+              <span style={{ fontWeight: 550 }}>自定义解析记录</span>
               <Button
                 size="small"
                 className="rigel-btn"
@@ -2248,7 +2253,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   })
                 }
               />
-              <span>热点记录预刷新 (Prefetch)</span>
+              <span>热点记录预刷新</span>
               <InputNumber
                 min={1}
                 addonBefore="预刷新触发命中数"
@@ -2440,24 +2445,36 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                 <InputNumber
                   addonBefore="响应上限"
                   addonAfter="次/秒"
-                  min={1}
+                  min={0}
                   value={rlModal.editing.responses_per_second}
                   onChange={(v) =>
                     setRlModal({
                       open: true,
-                      editing: { ...rlModal.editing!, responses_per_second: v ?? 120 },
+                      editing: { ...rlModal.editing!, responses_per_second: v ?? 0 },
                     })
                   }
                 />
                 <InputNumber
                   addonBefore="NXDOMAIN 上限"
                   addonAfter="次/秒"
-                  min={1}
-                  value={rlModal.editing.nxdomains_per_second ?? undefined}
+                  min={0}
+                  value={rlModal.editing.nxdomains_per_second ?? 0}
                   onChange={(v) =>
                     setRlModal({
                       open: true,
-                      editing: { ...rlModal.editing!, nxdomains_per_second: v },
+                      editing: { ...rlModal.editing!, nxdomains_per_second: v ?? 0 },
+                    })
+                  }
+                />
+                <InputNumber
+                  addonBefore="错误响应上限"
+                  addonAfter="次/秒"
+                  min={0}
+                  value={rlModal.editing.errors_per_second ?? 0}
+                  onChange={(v) =>
+                    setRlModal({
+                      open: true,
+                      editing: { ...rlModal.editing!, errors_per_second: v ?? 0 },
                     })
                   }
                 />
@@ -2475,7 +2492,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   }
                 />
                 <InputNumber
-                  addonBefore="TC=1 截断比例 (Slip)"
+                  addonBefore="TC=1 截断比例"
                   min={0}
                   max={100}
                   value={rlModal.editing.slip}
@@ -2492,25 +2509,25 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                 <InputNumber
                   addonBefore="速率上限"
                   addonAfter="次/秒"
-                  min={1}
+                  min={0}
                   value={rlModal.editing.qps}
                   onChange={(v) =>
-                    setRlModal({ open: true, editing: { ...rlModal.editing!, qps: v ?? 100 } })
+                    setRlModal({ open: true, editing: { ...rlModal.editing!, qps: v ?? 0 } })
                   }
                 />
                 <InputNumber
                   addonBefore="突发令牌数"
-                  min={1}
+                  min={0}
                   value={rlModal.editing.burst}
                   onChange={(v) =>
-                    setRlModal({ open: true, editing: { ...rlModal.editing!, burst: v ?? 200 } })
+                    setRlModal({ open: true, editing: { ...rlModal.editing!, burst: v ?? 0 } })
                   }
                 />
               </Space>
             )}
             <Select
               mode="tags"
-              placeholder="白名单网段（不限速，如 127.0.0.1/32, ::1/128）"
+              placeholder="白名单网段"
               value={rlModal.editing.allowlist}
               onChange={(vals) =>
                 setRlModal({ open: true, editing: { ...rlModal.editing!, allowlist: vals } })

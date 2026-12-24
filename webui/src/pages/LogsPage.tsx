@@ -62,9 +62,9 @@ const REMOTE_KIND_LABELS: Record<string, string> = {
 };
 
 const SYSLOG_FORMAT_OPTIONS = [
-  { value: 'rfc5424', label: 'RFC 5424（结构化键值）' },
-  { value: 'rfc3164', label: 'RFC 3164（传统 BSD 格式）' },
-  { value: 'json', label: 'Syslog JSON 载荷' },
+  { value: 'rfc5424', label: 'RFC 5424' },
+  { value: 'rfc3164', label: 'RFC 3164' },
+  { value: 'json', label: 'JSON' },
 ];
 
 const PORT_LABELS: Record<string, string> = {
@@ -523,7 +523,7 @@ export default function LogsPage({ config, onSaveConfig, onInspectTrace }: Props
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                     <div className="section-title">
                       <Database size={16} strokeWidth={1.75} />
-                      <span>本地查询日志（SQLite WAL · 默认开启）</span>
+                      <span>本地查询日志</span>
                     </div>
                     <Tag color="green">运行中</Tag>
                   </div>
@@ -607,7 +607,7 @@ export default function LogsPage({ config, onSaveConfig, onInspectTrace }: Props
                   <div className="section-header">
                     <div className="section-title">
                       <Send size={16} strokeWidth={1.75} />
-                      <span>远程日志转发（与本地日志并行上报）</span>
+                      <span>远程日志转发</span>
                     </div>
                     <Button
                       size="small"
@@ -934,7 +934,7 @@ export default function LogsPage({ config, onSaveConfig, onInspectTrace }: Props
                         })
                       }
                     />
-                    <span>启用 RFC 6587 长度前缀分帧 (Octet-Counting)</span>
+                    <span>RFC 6587 长度前缀分帧</span>
                   </Space>
                 )}
               </>
