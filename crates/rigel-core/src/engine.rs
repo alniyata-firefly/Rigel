@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::config::RigelConfig;
-use crate::context::QueryContext;
+use crate::context::{IngressMeta, QueryContext};
 use crate::dag::ValidationReport;
 use crate::error::Result;
 use crate::telemetry::ServerStats;
@@ -33,6 +33,17 @@ pub struct ReloadStash {
 #[async_trait]
 pub trait DnsEngine: Send + Sync {
     async fn execute_workflow(&self, workflow_id: &str, ctx: &mut QueryContext) -> Result<()>;
+
+    /// Handle special wire messages (RFC 1996 NOTIFY, RFC 2136 UPDATE, RFC 1995 AXFR/IXFR)
+    /// directly before standard recursive query validation. Returns one or more raw DNS wire
+    /// frames if handled, or `None` to fall through to normal query processing.
+    async fn handle_special_wire(
+        &self,
+        _wire: &[u8],
+        _ingress: &IngressMeta,
+    ) -> Option<Vec<Vec<u8>>> {
+        None
+    }
 
     async fn start(&self) -> Result<()>;
 

@@ -22,7 +22,7 @@ use rigel_core::{
 use rigel_proto::{
     IpPrefixTable, Message, ResponseCode, apply_edns_padding_468, build_minimal_header_response,
     canonicalize_ip, decode_query, encode_message, encode_udp_response, inspect_wire_header,
-    min_record_ttl,
+    min_record_ttl, skip_wire_name,
 };
 use socket2::{Domain, Protocol as SockProto, Socket, TcpKeepalive, Type};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -1048,7 +1048,10 @@ async fn run_udp_loop(
                 if hdr.qr {
                     continue;
                 }
-                if hdr.tc || hdr.qdcount != 1 || hdr.ancount != 0 || hdr.nscount != 0 {
+                let is_special_opcode = matches!(hdr.opcode, 4 | 5);
+                if !is_special_opcode
+                    && (hdr.tc || hdr.qdcount != 1 || hdr.ancount != 0 || hdr.nscount != 0)
+                {
                     if let Some(reply) = build_minimal_header_response(&buf[..len], 1, false) {
                         let _ = send_udp_packet(&socket, &reply, peer, pktinfo).await;
                     }
@@ -1066,6 +1069,20 @@ async fn run_udp_loop(
                 let lid = listener_id.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let mut ingress = IngressMeta::simple(lid, peer, Protocol::Udp);
+                    ingress.local_addr = local_addr;
+                    if is_special_opcode {
+                        if let Some(frames) = rt.engine.handle_special_wire(&packet, &ingress).await
+                            && let Some(first) = frames.first()
+                        {
+                            let _ = send_udp_packet(&sock, first, peer, pktinfo).await;
+                            return;
+                        }
+                        if let Some(reply) = build_minimal_header_response(&packet, 4, false) {
+                            let _ = send_udp_packet(&sock, &reply, peer, pktinfo).await;
+                        }
+                        return;
+                    }
                     let req = match decode_query(&packet) {
                         Ok(r) => r,
                         Err(_) => {
@@ -1075,8 +1092,6 @@ async fn run_udp_loop(
                             return;
                         }
                     };
-                    let mut ingress = IngressMeta::simple(lid, peer, Protocol::Udp);
-                    ingress.local_addr = local_addr;
                     match rt.handle_dns_reply(&workflow, ingress, req.clone(), true).await {
                         DnsReply::Wire { bytes, .. } => {
                             let _ = send_udp_packet(&sock, &bytes, peer, pktinfo).await;
@@ -1212,6 +1227,25 @@ fn configure_tcp_stream(stream: &tokio::net::TcpStream) {
     let _ = sock_ref.set_tcp_keepalive(&ka);
 }
 
+fn is_tcp_special_wire(payload: &[u8]) -> bool {
+    if payload.len() < 12 || (payload[2] & 0x80) != 0 {
+        return false;
+    }
+    let opcode = (payload[2] >> 3) & 0x0F;
+    if matches!(opcode, 4 | 5) {
+        return true;
+    }
+    if opcode == 0 && u16::from_be_bytes([payload[4], payload[5]]) >= 1 {
+        if let Some(next) = skip_wire_name(payload, 12)
+            && next + 2 <= payload.len()
+        {
+            let qtype = u16::from_be_bytes([payload[next], payload[next + 1]]);
+            return qtype == 251 || qtype == 252;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_dns_stream<S>(
     stream: S,
@@ -1275,6 +1309,29 @@ async fn handle_dns_stream<S>(
         match tokio::time::timeout(base_idle, reader.read_exact(&mut payload)).await {
             Ok(Ok(_)) => {}
             _ => break,
+        }
+        if is_tcp_special_wire(&payload) {
+            let Ok(permit) = inflight.clone().acquire_owned().await else {
+                break;
+            };
+            let tx = tx.clone();
+            let rt = runtime.current();
+            let lid = listener_id.clone();
+            let sni = server_name.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let mut ingress = IngressMeta::simple(lid, peer, protocol);
+                ingress.local_addr = local_addr;
+                ingress.server_name = sni;
+                if let Some(frames) = rt.engine.handle_special_wire(&payload, &ingress).await {
+                    for frame in frames {
+                        if tx.send(frame).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            continue;
         }
         let Ok(req) = decode_query(&payload) else {
             if let Some(hdr) = inspect_wire_header(&payload)

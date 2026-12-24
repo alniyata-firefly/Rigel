@@ -86,11 +86,17 @@ export interface UpstreamServerConfig {
   dial_addr?: string | null;
   timeout_secs: number;
   so_mark?: number | null;
+  dscp?: number | null;
   proxy?: string | null;
   bind_interface?: string | null;
   bind_ip?: string | null;
+  bind_ip_v6?: string | null;
   ecs?: string | null;
+  ecs_v4?: string | null;
+  ecs_v6?: string | null;
   ecs_probe_url?: string | null;
+  ecs_probe_urls_v4?: string[];
+  ecs_probe_urls_v6?: string[];
   ecs_v4_prefix?: number;
   ecs_v6_prefix?: number;
   max_inflight?: number;
@@ -387,6 +393,9 @@ export type NodeConfig =
       mode: string;
       local_dns_id?: string | null;
       adblock_id?: string | null;
+      auth_zone_ids?: string[];
+      authoritative_only?: boolean;
+      view_ip_sets?: Record<string, string>;
       rcode?: string | null;
       ede_code?: string | null;
       ede_text?: string | null;
@@ -556,13 +565,81 @@ export interface UpstreamServerMetrics {
 export interface DynamicEcsState {
   server_id: string;
   static_ecs?: string | null;
+  static_ecs_v4?: string | null;
+  static_ecs_v6?: string | null;
   probe_url?: string | null;
+  probe_urls_v4?: string[];
+  probe_urls_v6?: string[];
   active_ip?: string | null;
   active_prefix?: number | null;
+  active_v4?: string | null;
+  active_v4_prefix?: number | null;
+  active_v6?: string | null;
+  active_v6_prefix?: number | null;
   source: string;
   updated_at_unix: number;
   revision: number;
   last_error?: string | null;
+  last_error_v4?: string | null;
+  last_error_v6?: string | null;
+}
+
+export interface AuthZoneRow {
+  id: string;
+  origin: string;
+  kind: 'primary' | 'secondary' | string;
+  soa_mname: string;
+  soa_rname: string;
+  serial: number;
+  serial_policy: 'yyyymmddnn' | 'unix' | 'increment' | string;
+  refresh: number;
+  retry: number;
+  expire: number;
+  minimum: number;
+  primary_addrs: string[];
+  allow_transfer: string[];
+  also_notify: string[];
+  allow_update: string[];
+  tsig_key_name?: string | null;
+  enabled: boolean;
+  updated_at_ms?: number;
+}
+
+export interface AuthRrRow {
+  id?: number;
+  zone_id: string;
+  name: string;
+  rtype: string;
+  ttl: number;
+  rdata: string;
+  view: string;
+  weight: number;
+  enabled: boolean;
+  comment: string;
+  updated_at_ms?: number;
+}
+
+export interface AuthZoneBundle {
+  zone: AuthZoneRow;
+  records: AuthRrRow[];
+}
+
+export interface AuthZoneRevisionRow {
+  id: number;
+  zone_id: string;
+  serial: number;
+  source: string;
+  actor: string;
+  created_at_ms: number;
+  snapshot_json: string;
+}
+
+export interface AuthTsigKeyRow {
+  name: string;
+  algorithm: string;
+  secret_b64: string;
+  scope: string;
+  updated_at_ms?: number;
 }
 
 export interface UpstreamGroupStatus {
@@ -596,6 +673,18 @@ export interface OverviewResources {
   rate_limits: Record<string, unknown>[];
   log_stores: Record<string, unknown>[];
   failovers: FailoverStatus[];
+  auth_zones?: {
+    zone_count: number;
+    tsig_key_count: number;
+    zones: {
+      id: string;
+      origin: string;
+      kind: string;
+      serial: number;
+      enabled: boolean;
+      record_count: number;
+    }[];
+  };
 }
 
 export interface OverviewResponse {
@@ -666,6 +755,8 @@ export interface DnsTestResponse {
   workflow: string;
   dropped: boolean;
   rcode: string;
+  aa?: boolean;
+  ra?: boolean;
   answers: { name: string; type: string; ttl: number; data: string }[];
   ips: string[];
   upstream?: string | null;
@@ -814,10 +905,14 @@ export const api = {
       `/api/resources/upstreams/${encodeURIComponent(id)}/egress`,
       { method: 'POST', body: JSON.stringify({ action: 'refresh' }) },
     ),
-  overrideUpstreamEgress: (id: string, server_id: string, ip: string) =>
+  overrideUpstreamEgress: (
+    id: string,
+    server_id: string,
+    payload: { ip?: string; ipv4?: string; ipv6?: string },
+  ) =>
     requestJson<{ ok: boolean; state: DynamicEcsState }>(
       `/api/resources/upstreams/${encodeURIComponent(id)}/egress`,
-      { method: 'POST', body: JSON.stringify({ server_id, ip }) },
+      { method: 'POST', body: JSON.stringify({ server_id, ...payload }) },
     ),
   syncRuleset: (kind: 'domain_set' | 'ip_set' | 'adblock', id: string, url?: string) =>
     requestJson<{ ok: boolean; result: unknown }>(
@@ -929,4 +1024,62 @@ export const api = {
       `/api/resources/log-stores/${encodeURIComponent(id)}/records?${q.toString()}`,
     );
   },
+  listAuthZones: () =>
+    requestJson<{ storage_ready: boolean; items: AuthZoneBundle[] }>('/api/auth-zones'),
+  upsertAuthZone: (zone: AuthZoneRow) =>
+    requestJson<{ ok: boolean; zone: AuthZoneRow }>('/api/auth-zones', {
+      method: 'POST',
+      body: JSON.stringify(zone),
+    }),
+  deleteAuthZone: (id: string) =>
+    requestJson<{ ok: boolean; deleted: boolean }>(`/api/auth-zones/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  replaceAuthRecords: (id: string, records: AuthRrRow[]) =>
+    requestJson<{ ok: boolean; serial: number; count: number }>(
+      `/api/auth-zones/${encodeURIComponent(id)}/records`,
+      { method: 'PUT', body: JSON.stringify({ records }) },
+    ),
+  importAuthZone: (id: string, zone_text: string) =>
+    requestJson<{ ok: boolean; serial: number; imported: number }>(
+      `/api/auth-zones/${encodeURIComponent(id)}/import`,
+      { method: 'POST', body: JSON.stringify({ zone_text }) },
+    ),
+  exportAuthZone: async (id: string): Promise<string> => {
+    const res = await fetch(`/api/auth-zones/${encodeURIComponent(id)}/export`, {
+      credentials: 'same-origin',
+    });
+    if (!res.ok) throw new ApiError(res.status, `HTTP ${res.status}`);
+    return res.text();
+  },
+  listAuthRevisions: (id: string, limit = 50) =>
+    requestJson<{ items: AuthZoneRevisionRow[] }>(
+      `/api/auth-zones/${encodeURIComponent(id)}/revisions?limit=${limit}`,
+    ),
+  rollbackAuthZone: (id: string, serial: number) =>
+    requestJson<{ ok: boolean; serial: number }>(
+      `/api/auth-zones/${encodeURIComponent(id)}/rollback`,
+      { method: 'POST', body: JSON.stringify({ serial }) },
+    ),
+  notifyAuthZone: (id: string) =>
+    requestJson<{ ok: boolean; notified: number }>(
+      `/api/auth-zones/${encodeURIComponent(id)}/notify`,
+      { method: 'POST' },
+    ),
+  refreshAuthZone: (id: string) =>
+    requestJson<{ ok: boolean; serial: number; records: number }>(
+      `/api/auth-zones/${encodeURIComponent(id)}/refresh`,
+      { method: 'POST' },
+    ),
+  listTsigKeys: () => requestJson<{ items: AuthTsigKeyRow[] }>('/api/auth-tsig-keys'),
+  upsertTsigKey: (key: AuthTsigKeyRow) =>
+    requestJson<{ ok: boolean; key: AuthTsigKeyRow }>('/api/auth-tsig-keys', {
+      method: 'POST',
+      body: JSON.stringify(key),
+    }),
+  deleteTsigKey: (name: string) =>
+    requestJson<{ ok: boolean; deleted: boolean }>(
+      `/api/auth-tsig-keys/${encodeURIComponent(name)}`,
+      { method: 'DELETE' },
+    ),
 };

@@ -130,6 +130,11 @@ pub enum CompiledRespond {
         records: Vec<(RecordType, RData, u32)>,
         ttl: u32,
     },
+    AuthZone {
+        auth_zone_ids: Vec<String>,
+        authoritative_only: bool,
+        view_ip_sets: HashMap<String, String>,
+    },
     Drop,
 }
 
@@ -415,6 +420,9 @@ fn compile_workflow(wf: &WorkflowConfig) -> Result<CompiledWorkflow> {
                 mode,
                 local_dns_id,
                 adblock_id,
+                auth_zone_ids,
+                authoritative_only,
+                view_ip_sets,
                 rcode,
                 ede_code,
                 ede_text,
@@ -437,6 +445,11 @@ fn compile_workflow(wf: &WorkflowConfig) -> Result<CompiledWorkflow> {
                     "drop" => CompiledRespond::Drop,
                     "local_dns" => CompiledRespond::LocalDns {
                         local_dns_id: local_dns_id.clone().unwrap_or_default(),
+                    },
+                    "auth_zone" => CompiledRespond::AuthZone {
+                        auth_zone_ids: auth_zone_ids.clone(),
+                        authoritative_only: *authoritative_only,
+                        view_ip_sets: view_ip_sets.clone(),
                     },
                     "adblock_rewrite" => CompiledRespond::AdBlockRewrite {
                         adblock_id: adblock_id.clone().unwrap_or_default(),
@@ -1361,6 +1374,24 @@ fn apply_respond(kind: &CompiledRespond, resources: &ResourceHub, ctx: &mut Quer
             let mut resp = make_response(&ctx.request, ResponseCode::NXDomain);
             attach_synthetic_soa(&mut resp, 60);
             ctx.set_response(resp);
+        }
+        CompiledRespond::AuthZone {
+            auth_zone_ids,
+            authoritative_only,
+            view_ip_sets,
+        } => {
+            if resources.auth_zones.answer_query(
+                ctx,
+                auth_zone_ids,
+                *authoritative_only,
+                view_ip_sets,
+                &resources.ip_sets,
+            ) {
+                return;
+            }
+            let resp = make_response(&ctx.request, ResponseCode::Refused);
+            ctx.set_response(resp);
+            ctx.authoritative_flags = Some((false, !*authoritative_only));
         }
         CompiledRespond::AdBlockRewrite {
             adblock_id,

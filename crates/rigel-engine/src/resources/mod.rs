@@ -1,3 +1,4 @@
+pub mod auth_zone;
 pub mod cache;
 pub mod geo_formats;
 pub mod local_dns;
@@ -17,6 +18,7 @@ use rigel_core::{
 use rigel_proto::RecordType;
 use tokio::sync::Semaphore;
 
+use self::auth_zone::AuthZoneHub;
 use self::cache::CacheResource;
 use self::local_dns::LocalDnsResource;
 use self::log_store::LogStoreResource;
@@ -36,6 +38,7 @@ pub struct ResourceHub {
     pub optimizers: HashMap<String, Arc<OptimizerResource>>,
     pub rate_limits: HashMap<String, Arc<RateLimitResource>>,
     pub log_stores: HashMap<String, Arc<LogStoreResource>>,
+    pub auth_zones: Arc<AuthZoneHub>,
     /// Key: `"workflow_id:node_id"` -> stateful failover health tracker.
     pub query_healths: HashMap<String, Arc<QueryNodeHealth>>,
 }
@@ -97,12 +100,16 @@ impl ResourceHub {
             log_stores.insert(l.id.clone(), Arc::new(LogStoreResource::build(l, stash)));
         }
 
-        // Share primary SQLite StateStore with all dynamic domain sets for SCD Type 2 persistence.
-        if let Some(state_store) = log_stores.values().find_map(|ls| ls.state_store()) {
+        // Share primary SQLite StateStore with dynamic domain sets & authoritative zones.
+        let primary_state_store = log_stores.values().find_map(|ls| ls.state_store());
+        if let Some(ref state_store) = primary_state_store {
             for ds in domain_sets.values() {
                 ds.attach_state_store(state_store.clone());
             }
         }
+        let auth_zones = Arc::new(AuthZoneHub::new(
+            primary_state_store.map(|s| s as Arc<dyn rigel_storage::StateStore>),
+        ));
 
         // Build per-Query-node health trackers for every Query node with `health.enabled == true`.
         let mut query_healths = HashMap::new();
@@ -188,11 +195,14 @@ impl ResourceHub {
             optimizers,
             rate_limits,
             log_stores,
+            auth_zones,
             query_healths,
         })
     }
 
     pub async fn start_all(&self, stats: Arc<ServerStats>) -> Result<()> {
+        self.auth_zones.reload_from_store().await?;
+        self.auth_zones.start_background();
         for u in self.upstreams.values() {
             u.start_background();
         }
@@ -222,6 +232,7 @@ impl ResourceHub {
     }
 
     pub async fn stop_all(&self) {
+        self.auth_zones.stop_background();
         for qh in self.query_healths.values() {
             qh.stop_background();
         }
@@ -351,5 +362,9 @@ impl ResourceLookup for ResourceHub {
             .values()
             .find(|qh| qh.node_id == key)
             .is_some_and(|qh| qh.is_degraded())
+    }
+
+    fn auth_zone_matches(&self, zone_id: &str, domain: &str) -> bool {
+        self.auth_zones.matches_domain(zone_id, domain)
     }
 }

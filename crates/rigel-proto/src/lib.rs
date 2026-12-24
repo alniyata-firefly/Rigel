@@ -11,6 +11,7 @@
 //! - RFC 9619 / BIND 9 9.21.29 / PowerDNS Recursor (ingress guards & upstream response scrubbing)
 
 pub mod ip_table;
+pub mod tsig;
 pub mod wire;
 
 use std::collections::{HashMap, HashSet};
@@ -27,6 +28,10 @@ pub use hickory_proto::rr::{DNSClass, LowerName, Name, RData, Record, RecordType
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable, BinEncoder};
 
 pub use ip_table::{IpPrefixTable, IpPrefixValueTable, canonicalize_ip, canonicalize_net, mask_ip};
+pub use tsig::{
+    ALG_HMAC_SHA256, ALG_HMAC_SHA512, TSIG_CLASS_ANY, TSIG_TYPE, TsigAlgorithm, TsigKeySpec,
+    TsigRecord, canonical_label_name, extract_tsig, sign_tsig, verify_tsig,
+};
 pub use wire::{
     WireCacheBlob, WireHeader, append_minimal_opt_wire, apply_edns_padding_468,
     build_minimal_header_response, index_wire_response, inspect_wire_header,
@@ -1541,9 +1546,16 @@ pub fn build_static_rdata(rtype: RecordType, value: &str) -> Result<RData, Proto
                 .map_err(|_| ProtoError::InvalidName(format!("invalid AAAA IP '{val}'")))?;
             Ok(RData::AAAA(AAAA(ip)))
         }
+        RecordType::NS => Ok(RData::NS(NS(parse_fqdn(val)?))),
         RecordType::CNAME => Ok(RData::CNAME(CNAME(parse_fqdn(val)?))),
         RecordType::PTR => Ok(RData::PTR(PTR(parse_fqdn(val)?))),
-        RecordType::TXT => Ok(RData::TXT(TXT::new(vec![val.to_string()]))),
+        RecordType::TXT => {
+            let trimmed = val
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(val);
+            Ok(RData::TXT(TXT::new(vec![trimmed.to_string()])))
+        }
         RecordType::MX => {
             let mut parts = val.split_whitespace();
             let pref: u16 = parts

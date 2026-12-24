@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use rigel_core::{
-    DnsEngine, EngineBuilder, QueryContext, ReloadStash, Result, RigelConfig, ServerStats,
-    ValidationReport,
+    DnsEngine, EngineBuilder, IngressMeta, Protocol, QueryContext, ReloadStash, Result,
+    RigelConfig, ServerStats, ValidationReport,
 };
 
 use crate::executor::{CompiledWorkflowSet, run_workflow};
@@ -21,6 +21,9 @@ pub use resources::log_store::{QueryRecord, RecordQueryFilter, RecordQueryPage};
 pub use resources::optimizer::IpProbeView;
 pub use resources::rulesets::{ClassifierOverrides, LearnedDomainEntry, SubscriptionStatus};
 pub use resources::upstreams::DynamicEcsState;
+pub use rigel_storage::{
+    AuthRrRow, AuthTsigKeyRow, AuthZoneBundle, AuthZoneRevisionRow, AuthZoneRow,
+};
 
 pub struct RigelEngine {
     pub resources: Arc<ResourceHub>,
@@ -32,6 +35,21 @@ pub struct RigelEngine {
 impl DnsEngine for RigelEngine {
     async fn execute_workflow(&self, workflow_id: &str, ctx: &mut QueryContext) -> Result<()> {
         run_workflow(&self.workflows, &self.resources, workflow_id, ctx).await
+    }
+
+    async fn handle_special_wire(
+        &self,
+        wire: &[u8],
+        ingress: &IngressMeta,
+    ) -> Option<Vec<Vec<u8>>> {
+        self.resources
+            .auth_zones
+            .handle_special_wire(
+                wire,
+                ingress.client_ip(),
+                matches!(ingress.protocol, Protocol::Tcp | Protocol::Dot),
+            )
+            .await
     }
 
     async fn start(&self) -> Result<()> {
@@ -142,6 +160,7 @@ impl DnsEngine for RigelEngine {
             "rate_limits": rate_limits,
             "log_stores": log_stores,
             "failovers": failovers,
+            "auth_zones": self.resources.auth_zones.summary_json(),
         })
     }
 

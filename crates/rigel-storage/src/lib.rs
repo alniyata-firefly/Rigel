@@ -8,6 +8,7 @@
 //! - `VictoriaLogsClient`: gzip-compressed batched HTTP ingest with low-cardinality stream fields,
 //!   bounded local disk spool on outage, and read-only LogsQL query support.
 
+pub mod auth_store;
 pub mod remote_logs;
 pub mod sqlite_logs;
 pub mod sqlite_state;
@@ -20,6 +21,9 @@ use rigel_core::{QueryRecord, Result, TraceHop};
 use serde::{Deserialize, Serialize};
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
+pub use auth_store::{
+    AuthRrRow, AuthTsigKeyRow, AuthZoneBundle, AuthZoneRevisionRow, AuthZoneRow, next_soa_serial,
+};
 pub use remote_logs::{RemoteLogReaderSpec, VictoriaLogsClient};
 pub use sqlite_logs::SqliteMonthlyLogStore;
 pub use sqlite_state::SqliteStateStore;
@@ -404,6 +408,33 @@ pub trait StateStore: Send + Sync {
         limit: usize,
     ) -> Result<Vec<RouteChainRow>>;
     async fn prune_closed_routes(&self, older_than_ms: i64) -> Result<u64>;
+
+    // Authoritative DNS zones, RRsets, revisions & TSIG keys (v0.3.0)
+    async fn list_auth_bundles(&self) -> Result<Vec<AuthZoneBundle>>;
+    async fn upsert_auth_zone(&self, zone: &AuthZoneRow) -> Result<AuthZoneRow>;
+    async fn delete_auth_zone(&self, zone_id: &str) -> Result<bool>;
+    async fn replace_auth_rrsets(
+        &self,
+        zone_id: &str,
+        records: &[AuthRrRow],
+        explicit_serial: Option<u32>,
+        source: &str,
+        actor: &str,
+    ) -> Result<u32>;
+    async fn list_auth_revisions(
+        &self,
+        zone_id: &str,
+        limit: usize,
+    ) -> Result<Vec<AuthZoneRevisionRow>>;
+    async fn rollback_auth_zone(
+        &self,
+        zone_id: &str,
+        target_serial: u32,
+        actor: &str,
+    ) -> Result<u32>;
+    async fn list_tsig_keys(&self) -> Result<Vec<AuthTsigKeyRow>>;
+    async fn upsert_tsig_key(&self, key: &AuthTsigKeyRow) -> Result<AuthTsigKeyRow>;
+    async fn delete_tsig_key(&self, name: &str) -> Result<bool>;
 }
 
 #[async_trait]

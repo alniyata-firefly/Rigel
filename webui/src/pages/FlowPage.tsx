@@ -239,6 +239,7 @@ function summarizeNode(cfg: NodeConfig, config: RigelConfig): string {
       const map: Record<string, string> = {
         passthrough: '透传响应',
         local_dns: localName ? `本地解析 · ${localName}` : '本地解析',
+        auth_zone: cfg.authoritative_only ? '权威区域解析 (纯权威)' : '权威区域解析',
         adblock_rewrite: adName ? `广告拦截与改写 · ${adName}` : '广告拦截与改写',
         reject: `拒答 ${cfg.rcode || 'REFUSED'}`,
         black_hole: '黑洞地址响应',
@@ -2455,6 +2456,7 @@ export default function FlowPage({
                     options={[
                       { value: 'passthrough', label: '透传当前响应' },
                       { value: 'local_dns', label: '局域网本地解析' },
+                      { value: 'auth_zone', label: '权威区域应答' },
                       { value: 'adblock_rewrite', label: '广告规则拦截与改写' },
                       { value: 'reject', label: '指定状态码拒答' },
                       { value: 'black_hole', label: '黑洞地址响应' },
@@ -2463,6 +2465,95 @@ export default function FlowPage({
                     ]}
                   />
                 </div>
+                {selectedNode.config.mode === 'auth_zone' && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <span style={{ fontSize: 12.5 }}>纯权威模式 (关闭递归 RA=0，未托管域返回 REFUSED)</span>
+                      <Switch
+                        size="small"
+                        checked={Boolean(selectedNode.config.authoritative_only)}
+                        onChange={(v) =>
+                          patchSelectedNode((n) =>
+                            n.config.type === 'respond'
+                              ? { ...n, config: { ...n.config, authoritative_only: v } }
+                              : n,
+                          )
+                        }
+                      />
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>
+                        智能视图映射 (GeoDNS View 名称 → IP 集合，可选)
+                      </div>
+                      {Object.entries(selectedNode.config.view_ip_sets ?? {}).map(([vName, setId]) => (
+                        <div key={vName} style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
+                          <Input
+                            size="small"
+                            style={{ width: 110 }}
+                            value={vName}
+                            disabled
+                          />
+                          <Select
+                            size="small"
+                            style={{ flex: 1 }}
+                            value={setId}
+                            onChange={(nextSet) =>
+                              patchSelectedNode((n) => {
+                                if (n.config.type !== 'respond') return n;
+                                const nextMap = { ...(n.config.view_ip_sets ?? {}) };
+                                nextMap[vName] = nextSet;
+                                return { ...n, config: { ...n.config, view_ip_sets: nextMap } };
+                              })
+                            }
+                            options={draft.resources.ip_sets.map((s) => ({
+                              value: s.id,
+                              label: s.name || s.id,
+                            }))}
+                          />
+                          <Button
+                            size="small"
+                            type="text"
+                            danger
+                            onClick={() =>
+                              patchSelectedNode((n) => {
+                                if (n.config.type !== 'respond') return n;
+                                const nextMap = { ...(n.config.view_ip_sets ?? {}) };
+                                delete nextMap[vName];
+                                return { ...n, config: { ...n.config, view_ip_sets: nextMap } };
+                              })
+                            }
+                          >
+                            删除
+                          </Button>
+                        </div>
+                      ))}
+                      {draft.resources.ip_sets.length > 0 && (
+                        <Button
+                          size="small"
+                          className="rigel-btn"
+                          onClick={() => {
+                            const key = `view_${Object.keys(selectedNode.config.type === 'respond' ? selectedNode.config.view_ip_sets ?? {} : {}).length + 1}`;
+                            patchSelectedNode((n) => {
+                              if (n.config.type !== 'respond') return n;
+                              return {
+                                ...n,
+                                config: {
+                                  ...n.config,
+                                  view_ip_sets: {
+                                    ...(n.config.view_ip_sets ?? {}),
+                                    [key]: draft.resources.ip_sets[0].id,
+                                  },
+                                },
+                              };
+                            });
+                          }}
+                        >
+                          新增视图映射
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                )}
                 {selectedNode.config.mode === 'local_dns' && (
                   <Select
                     style={{ width: '100%' }}

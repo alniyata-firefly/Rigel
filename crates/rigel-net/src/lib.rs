@@ -6,4 +6,6 @@ pub mod tls;
 pub mod upstream;
 
 pub use listener::{ListenerHost, PreparedListenerSync};
-pub use upstream::{UpstreamConfig, UpstreamMetricsSnapshot, UpstreamTransport};
+pub use upstream::{
+    UpstreamConfig, UpstreamMetricsSnapshot, UpstreamTransport, probe_http_egress_ip,
+};

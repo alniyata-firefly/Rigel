@@ -4,6 +4,7 @@ import zhCN from 'antd/locale/zh_CN';
 import {
   AlertTriangle,
   Database,
+  Globe2,
   LayoutDashboard,
   LogOut,
   Monitor,
@@ -28,10 +29,11 @@ import AuthGate from './components/AuthGate';
 import OverviewPage from './pages/OverviewPage';
 import FlowPage from './pages/FlowPage';
 import ResourcesPage from './pages/ResourcesPage';
+import AuthZonesPage from './pages/AuthZonesPage';
 import LogsPage from './pages/LogsPage';
 import SystemPage from './pages/SystemPage';
 
-type NavKey = 'overview' | 'flow' | 'resources' | 'logs' | 'system';
+type NavKey = 'overview' | 'flow' | 'resources' | 'auth_zones' | 'logs' | 'system';
 type ThemePref = 'light' | 'dark' | 'system';
 
 export interface HighlightTraceState {
@@ -44,6 +46,7 @@ const NAV_ITEMS: { key: NavKey; label: string; icon: typeof LayoutDashboard }[] 
   { key: 'overview', label: '系统概览', icon: LayoutDashboard },
   { key: 'flow', label: '流程编排', icon: Workflow },
   { key: 'resources', label: '资源管理', icon: Database },
+  { key: 'auth_zones', label: '权威区域', icon: Globe2 },
   { key: 'logs', label: '系统日志', icon: ScrollText },
   { key: 'system', label: '系统设置', icon: SlidersHorizontal },
 ];
@@ -282,6 +285,11 @@ export default function App() {
                       {item.key === 'resources' && (
                         <span className="nav-badge numeric">{totalResources}</span>
                       )}
+                      {item.key === 'auth_zones' && (
+                        <span className="nav-badge numeric">
+                          {overview?.resources.auth_zones?.zone_count ?? 0}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -420,6 +428,7 @@ export default function App() {
                     onRefresh={refreshAll}
                   />
                 )}
+                {nav === 'auth_zones' && <AuthZonesPage onRefresh={refreshAll} />}
                 {nav === 'logs' && (
                   <LogsPage
                     config={configRes?.config ?? null}

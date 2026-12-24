@@ -43,11 +43,15 @@ pub struct UpstreamConfig {
     #[serde(default)]
     pub so_mark: Option<u32>,
     #[serde(default)]
+    pub dscp: Option<u8>,
+    #[serde(default)]
     pub proxy: Option<String>,
     #[serde(default)]
     pub bind_interface: Option<String>,
     #[serde(default)]
     pub bind_ip: Option<String>,
+    #[serde(default)]
+    pub bind_ip_v6: Option<String>,
     #[serde(default = "default_max_inflight")]
     pub max_inflight: usize,
     #[serde(default = "default_idle_timeout_secs")]
@@ -69,6 +73,7 @@ pub struct UpstreamMetricsSnapshot {
     pub id: String,
     pub addr: String,
     pub so_mark: Option<u32>,
+    pub dscp: Option<u8>,
     pub proxy_configured: bool,
     pub bind_interface: Option<String>,
     pub bind_ip: Option<String>,
@@ -138,8 +143,10 @@ impl ProxySpec {
 #[derive(Debug, Clone, Default)]
 struct EgressOpts {
     so_mark: Option<u32>,
+    dscp: Option<u8>,
     bind_interface: Option<String>,
     bind_ip: Option<IpAddr>,
+    bind_ip_v6: Option<IpAddr>,
     proxy: Option<ProxySpec>,
 }
 
@@ -712,6 +719,7 @@ pub struct UpstreamTransport {
     pub id: String,
     pub raw_addr: String,
     pub so_mark: Option<u32>,
+    pub dscp: Option<u8>,
     pub bind_interface: Option<String>,
     pub bind_ip: Option<String>,
     pub proxy_configured: bool,
@@ -755,10 +763,25 @@ impl UpstreamTransport {
             }
         }
 
+        if let Some(d) = cfg.dscp
+            && d > 63
+        {
+            return Err(RigelError::Config(format!(
+                "upstream '{}': dscp must be 0..=63, got {d}",
+                cfg.id
+            )));
+        }
         let bind_ip = match cfg.bind_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => Some(
                 raw.parse::<IpAddr>()
                     .map_err(|_| RigelError::Config(format!("upstream '{}': invalid bind_ip '{raw}'", cfg.id)))?,
+            ),
+            None => None,
+        };
+        let bind_ip_v6 = match cfg.bind_ip_v6.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(
+                raw.parse::<IpAddr>()
+                    .map_err(|_| RigelError::Config(format!("upstream '{}': invalid bind_ip_v6 '{raw}'", cfg.id)))?,
             ),
             None => None,
         };
@@ -775,13 +798,17 @@ impl UpstreamTransport {
 
         let egress = EgressOpts {
             so_mark: cfg.so_mark,
+            dscp: cfg.dscp,
             bind_interface: bind_interface.clone(),
             bind_ip,
+            bind_ip_v6,
             proxy,
         };
         let needs_direct_tcp = egress.so_mark.is_some()
+            || egress.dscp.is_some()
             || egress.bind_interface.is_some()
             || egress.bind_ip.is_some()
+            || egress.bind_ip_v6.is_some()
             || egress.proxy.is_some();
 
         let mut dyn_target: Option<Arc<DynamicTarget>> = None;
@@ -943,6 +970,7 @@ impl UpstreamTransport {
             id: cfg.id.clone(),
             raw_addr: addr.to_string(),
             so_mark: cfg.so_mark,
+            dscp: cfg.dscp,
             bind_interface,
             bind_ip: cfg.bind_ip.clone(),
             proxy_configured: egress.proxy.is_some(),
@@ -987,6 +1015,7 @@ impl UpstreamTransport {
             id: self.id.clone(),
             addr: self.raw_addr.clone(),
             so_mark: self.so_mark,
+            dscp: self.dscp,
             proxy_configured: self.proxy_configured,
             bind_interface: self.bind_interface.clone(),
             bind_ip: self.bind_ip.clone(),
@@ -1361,6 +1390,26 @@ fn make_client_std_udp(target: SocketAddr, egress: &EgressOpts) -> Result<StdUdp
         let fd = sock.as_raw_fd();
         let on: libc::c_int = 1;
         unsafe {
+            if let Some(dscp) = egress.dscp {
+                let tos: libc::c_int = ((dscp & 0x3F) as libc::c_int) << 2;
+                if target.is_ipv6() {
+                    let _ = libc::setsockopt(
+                        fd,
+                        libc::IPPROTO_IPV6,
+                        libc::IPV6_TCLASS,
+                        (&tos as *const libc::c_int).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                } else {
+                    let _ = libc::setsockopt(
+                        fd,
+                        libc::IPPROTO_IP,
+                        libc::IP_TOS,
+                        (&tos as *const libc::c_int).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                }
+            }
             if target.is_ipv6() {
                 let _ = libc::setsockopt(
                     fd,
@@ -1381,11 +1430,19 @@ fn make_client_std_udp(target: SocketAddr, egress: &EgressOpts) -> Result<StdUdp
         }
     }
 
-    let bind_addr = match (egress.bind_ip, target.is_ipv6()) {
-        (Some(IpAddr::V6(v6)), true) => SocketAddr::new(IpAddr::V6(v6), 0),
-        (Some(IpAddr::V4(v4)), false) => SocketAddr::new(IpAddr::V4(v4), 0),
-        (_, true) => SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], 0)),
-        (_, false) => SocketAddr::from(([0, 0, 0, 0], 0)),
+    let bind_addr = if target.is_ipv6() {
+        let v6 = match (egress.bind_ip_v6, egress.bind_ip) {
+            (Some(IpAddr::V6(ip)), _) => Some(ip),
+            (_, Some(IpAddr::V6(ip))) => Some(ip),
+            _ => None,
+        };
+        SocketAddr::new(IpAddr::V6(v6.unwrap_or(std::net::Ipv6Addr::UNSPECIFIED)), 0)
+    } else {
+        let v4 = match egress.bind_ip {
+            Some(IpAddr::V4(ip)) => Some(ip),
+            _ => None,
+        };
+        SocketAddr::new(IpAddr::V4(v4.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED)), 0)
     };
     sock.set_nonblocking(true)?;
     sock.bind(&bind_addr.into())?;
@@ -1413,10 +1470,31 @@ async fn connect_raw_tcp(target: SocketAddr, egress: &EgressOpts) -> Result<TcpS
             s2.bind_device(Some(iface.as_bytes()))?;
         }
         use std::os::fd::AsRawFd;
+        let fd = sock.as_raw_fd();
         let on: libc::c_int = 1;
         unsafe {
+            if let Some(dscp) = egress.dscp {
+                let tos: libc::c_int = ((dscp & 0x3F) as libc::c_int) << 2;
+                if target.is_ipv6() {
+                    let _ = libc::setsockopt(
+                        fd,
+                        libc::IPPROTO_IPV6,
+                        libc::IPV6_TCLASS,
+                        (&tos as *const libc::c_int).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                } else {
+                    let _ = libc::setsockopt(
+                        fd,
+                        libc::IPPROTO_IP,
+                        libc::IP_TOS,
+                        (&tos as *const libc::c_int).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                }
+            }
             let _ = libc::setsockopt(
-                sock.as_raw_fd(),
+                fd,
                 libc::IPPROTO_IP,
                 libc::IP_BIND_ADDRESS_NO_PORT,
                 (&on as *const libc::c_int).cast(),
@@ -1424,14 +1502,20 @@ async fn connect_raw_tcp(target: SocketAddr, egress: &EgressOpts) -> Result<TcpS
             );
         }
     }
-    if let Some(bind_ip) = egress.bind_ip {
-        let matched = match (bind_ip, target.is_ipv6()) {
-            (IpAddr::V6(_), true) | (IpAddr::V4(_), false) => Some(SocketAddr::new(bind_ip, 0)),
+    let chosen_bind = if target.is_ipv6() {
+        match (egress.bind_ip_v6, egress.bind_ip) {
+            (Some(IpAddr::V6(ip)), _) => Some(SocketAddr::new(IpAddr::V6(ip), 0)),
+            (_, Some(IpAddr::V6(ip))) => Some(SocketAddr::new(IpAddr::V6(ip), 0)),
             _ => None,
-        };
-        if let Some(addr) = matched {
-            sock.bind(addr)?;
         }
+    } else {
+        match egress.bind_ip {
+            Some(IpAddr::V4(ip)) => Some(SocketAddr::new(IpAddr::V4(ip), 0)),
+            _ => None,
+        }
+    };
+    if let Some(addr) = chosen_bind {
+        sock.bind(addr)?;
     }
     let stream = sock.connect(target).await?;
     let _ = stream.set_nodelay(true);
@@ -1712,4 +1796,186 @@ fn resolve_all_via_bootstrap_sync(
         }
     }
     None
+}
+
+/// Perform an HTTP/HTTPS plain-text egress IP probe over a direct socket that honors
+/// `dscp` (`IP_TOS` / `IPV6_TCLASS`), `so_mark`, `bind_interface`, `bind_ip`, and `bind_ip_v6`.
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_http_egress_ip(
+    url_str: &str,
+    want_v6: bool,
+    so_mark: Option<u32>,
+    dscp: Option<u8>,
+    bind_interface: Option<&str>,
+    bind_ip: Option<&str>,
+    bind_ip_v6: Option<&str>,
+) -> std::result::Result<IpAddr, String> {
+    let parsed = Url::parse(url_str.trim()).map_err(|e| format!("invalid probe URL: {e}"))?;
+    let is_https = match parsed.scheme() {
+        "https" => true,
+        "http" => false,
+        other => return Err(format!("unsupported probe URL scheme '{other}'")),
+    };
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "probe URL missing host".to_string())?
+        .trim_matches(['[', ']'])
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "probe URL missing port".to_string())?;
+    let path = match parsed.query() {
+        Some(q) => format!("{}?{q}", parsed.path()),
+        None => parsed.path().to_string(),
+    };
+
+    let target: SocketAddr = if let Ok(ip) = host.parse::<IpAddr>() {
+        if ip.is_ipv6() != want_v6 {
+            return Err(format!(
+                "probe host IP '{ip}' does not match requested family ({})",
+                if want_v6 { "IPv6" } else { "IPv4" }
+            ));
+        }
+        SocketAddr::new(ip, port)
+    } else {
+        let lookup = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        .map_err(|_| "probe host DNS resolve timeout".to_string())?
+        .map_err(|e| format!("probe host resolve failed: {e}"))?;
+        lookup
+            .into_iter()
+            .find(|sa| sa.is_ipv6() == want_v6)
+            .ok_or_else(|| {
+                format!(
+                    "probe host '{host}' has no {} address",
+                    if want_v6 { "IPv6" } else { "IPv4" }
+                )
+            })?
+    };
+
+    let egress = EgressOpts {
+        so_mark,
+        dscp,
+        bind_interface: bind_interface
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        bind_ip: bind_ip.and_then(|s| s.trim().parse::<IpAddr>().ok()),
+        bind_ip_v6: bind_ip_v6.and_then(|s| s.trim().parse::<IpAddr>().ok()),
+        proxy: None,
+    };
+
+    let tcp = tokio::time::timeout(Duration::from_secs(3), connect_raw_tcp(target, &egress))
+        .await
+        .map_err(|_| "HTTP probe connect timeout".to_string())?
+        .map_err(|e| format!("HTTP probe connect failed: {e}"))?;
+
+    let host_hdr = if (is_https && port == 443) || (!is_https && port == 80) {
+        if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        }
+    } else if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let req_bytes = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: Rigel/0.3\r\nAccept: text/plain, */*\r\nConnection: close\r\n\r\n"
+    );
+
+    let mut raw_resp = Vec::with_capacity(512);
+    if is_https {
+        let tls_cfg = build_client_tls_config(vec![b"http/1.1".to_vec()]);
+        let server_name = ServerName::try_from(host.clone())
+            .map_err(|_| format!("invalid TLS SNI '{host}'"))?;
+        let connector = TlsConnector::from(tls_cfg);
+        let mut tls_stream = tokio::time::timeout(
+            Duration::from_secs(4),
+            connector.connect(server_name, tcp),
+        )
+        .await
+        .map_err(|_| "HTTPS probe TLS handshake timeout".to_string())?
+        .map_err(|e| format!("HTTPS probe TLS handshake failed: {e}"))?;
+        tls_stream
+            .write_all(req_bytes.as_bytes())
+            .await
+            .map_err(|e| format!("HTTPS probe write failed: {e}"))?;
+        let mut buf = [0u8; 512];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, tls_stream.read(&mut buf)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    if raw_resp.len() + n > 4096 {
+                        return Err("probe HTTP response too large".into());
+                    }
+                    raw_resp.extend_from_slice(&buf[..n]);
+                }
+                Ok(Err(e)) => return Err(format!("HTTPS probe read failed: {e}")),
+                Err(_) => return Err("HTTPS probe read timeout".into()),
+            }
+        }
+    } else {
+        let mut tcp = tcp;
+        tcp.write_all(req_bytes.as_bytes())
+            .await
+            .map_err(|e| format!("HTTP probe write failed: {e}"))?;
+        let mut buf = [0u8; 512];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, tcp.read(&mut buf)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    if raw_resp.len() + n > 4096 {
+                        return Err("probe HTTP response too large".into());
+                    }
+                    raw_resp.extend_from_slice(&buf[..n]);
+                }
+                Ok(Err(e)) => return Err(format!("HTTP probe read failed: {e}")),
+                Err(_) => return Err("HTTP probe read timeout".into()),
+            }
+        }
+    }
+
+    let text = String::from_utf8_lossy(&raw_resp);
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))
+        .ok_or_else(|| "malformed HTTP probe response".to_string())?;
+    let status_line = head.lines().next().unwrap_or("");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status_code) {
+        return Err(format!("HTTP probe returned status {status_code}"));
+    }
+    let body_trimmed = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        // Parse first chunk line
+        body.lines()
+            .skip(1)
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"')
+    } else {
+        body.trim().trim_matches('"')
+    };
+    body_trimmed
+        .parse::<IpAddr>()
+        .map_err(|_| format!("invalid IP in probe response: '{body_trimmed}'"))
 }

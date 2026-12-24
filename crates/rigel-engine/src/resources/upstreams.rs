@@ -15,14 +15,14 @@ use rigel_core::{
 };
 use rigel_net::{UpstreamConfig, UpstreamMetricsSnapshot, UpstreamTransport};
 use rigel_proto::{
-    ClientSubnet, Message, Query, RecordType, ResponseCode, ResponseDisposition, classify_response,
-    ecs_privacy_zero, extract_answer_ips, mask_ip, merge_positive_addresses, parse_fqdn, set_ecs,
+    ClientSubnet, IpClass, Message, Query, RecordType, ResponseCode, ResponseDisposition,
+    classify_ip, classify_response, decode_message, ecs_privacy_zero, encode_message,
+    extract_answer_ips, mask_ip, merge_positive_addresses, parse_fqdn, set_ecs,
 };
 use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol as SockProto, Socket, Type};
 use tokio::sync::{Notify, Semaphore};
 use tracing::{info, warn};
-
-const MAX_ECS_PROBE_BODY_BYTES: usize = 4096;
 
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -67,18 +67,34 @@ pub struct DynamicEcsState {
     pub probe_url: Option<String>,
     pub active_ip: Option<String>,
     pub active_prefix: Option<u8>,
+    #[serde(default)]
+    pub active_v4: Option<String>,
+    #[serde(default)]
+    pub active_v4_prefix: Option<u8>,
+    #[serde(default)]
+    pub active_v6: Option<String>,
+    #[serde(default)]
+    pub active_v6_prefix: Option<u8>,
     pub source: String,
     pub updated_at_unix: u64,
     pub revision: u64,
     pub last_error: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct DualDynamicEcs {
+    v4: Option<ClientSubnet>,
+    v6: Option<ClientSubnet>,
+    state: DynamicEcsState,
+}
+
 #[derive(Debug)]
 struct UpstreamSlot {
     spec: UpstreamServerConfig,
     transport: Arc<UpstreamTransport>,
-    static_ecs: Option<ClientSubnet>,
-    dynamic_ecs: RwLock<Option<(ClientSubnet, DynamicEcsState)>>,
+    static_ecs_v4: Option<ClientSubnet>,
+    static_ecs_v6: Option<ClientSubnet>,
+    dynamic_ecs: RwLock<Option<DualDynamicEcs>>,
     ewma_us: AtomicU64,
     consecutive_errs: AtomicU32,
     backoff_until_ms: AtomicU64,
@@ -116,28 +132,51 @@ impl UpstreamSlot {
         }
     }
 
-    fn current_ecs(&self) -> Option<ClientSubnet> {
-        if let Ok(guard) = self.dynamic_ecs.read()
-            && let Some((cs, _)) = *guard
-        {
-            return Some(cs);
+    fn current_ecs_for(&self, qtype: Option<RecordType>) -> Option<ClientSubnet> {
+        let (dyn_v4, dyn_v6) = self
+            .dynamic_ecs
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|d| (d.v4, d.v6)))
+            .unwrap_or((None, None));
+        let eff_v4 = dyn_v4.or(self.static_ecs_v4);
+        let eff_v6 = dyn_v6.or(self.static_ecs_v6);
+        match qtype {
+            Some(RecordType::AAAA) => eff_v6.or(eff_v4),
+            Some(RecordType::A) => eff_v4.or(eff_v6),
+            _ => eff_v4.or(eff_v6),
         }
-        self.static_ecs
     }
 
     fn ecs_status(&self) -> DynamicEcsState {
         if let Ok(guard) = self.dynamic_ecs.read()
-            && let Some((_, ref state)) = *guard
+            && let Some(ref d) = *guard
         {
-            return state.clone();
+            return d.state.clone();
         }
+        let primary = self.static_ecs_v4.or(self.static_ecs_v6);
         DynamicEcsState {
             server_id: self.spec.id.clone(),
-            static_ecs: self.spec.ecs.clone(),
-            probe_url: self.spec.ecs_probe_url.clone(),
-            active_ip: self.static_ecs.map(|c| c.addr().to_string()),
-            active_prefix: self.static_ecs.map(|c| c.source_prefix()),
-            source: if self.static_ecs.is_some() {
+            static_ecs: self
+                .spec
+                .ecs_v4
+                .clone()
+                .or_else(|| self.spec.ecs.clone())
+                .or_else(|| self.spec.ecs_v6.clone()),
+            probe_url: self
+                .spec
+                .ecs_probe_urls_v4
+                .first()
+                .cloned()
+                .or_else(|| self.spec.ecs_probe_url.clone())
+                .or_else(|| self.spec.ecs_probe_urls_v6.first().cloned()),
+            active_ip: primary.map(|c| c.addr().to_string()),
+            active_prefix: primary.map(|c| c.source_prefix()),
+            active_v4: self.static_ecs_v4.map(|c| c.addr().to_string()),
+            active_v4_prefix: self.static_ecs_v4.map(|c| c.source_prefix()),
+            active_v6: self.static_ecs_v6.map(|c| c.addr().to_string()),
+            active_v6_prefix: self.static_ecs_v6.map(|c| c.source_prefix()),
+            source: if primary.is_some() {
                 "static".into()
             } else {
                 "none".into()
@@ -146,6 +185,35 @@ impl UpstreamSlot {
             revision: 0,
             last_error: None,
         }
+    }
+
+    fn probe_urls_v4(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .spec
+            .ecs_probe_urls_v4
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if out.is_empty()
+            && let Some(u) = self.spec.ecs_probe_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            out.push(u.to_string());
+        }
+        out
+    }
+
+    fn probe_urls_v6(&self) -> Vec<String> {
+        self.spec
+            .ecs_probe_urls_v6
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    fn has_any_probes(&self) -> bool {
+        !self.probe_urls_v4().is_empty() || !self.probe_urls_v6().is_empty()
     }
 }
 
@@ -237,29 +305,90 @@ impl UpstreamGroupResource {
                     dial_addr: u.dial_addr.clone(),
                     timeout_secs: u.timeout_secs,
                     so_mark: u.so_mark,
+                    dscp: u.dscp,
                     proxy: u.proxy.clone(),
                     bind_interface: u.bind_interface.clone(),
                     bind_ip: u.bind_ip.clone(),
+                    bind_ip_v6: u.bind_ip_v6.clone(),
                     max_inflight: u.max_inflight,
                     idle_timeout_secs: u.idle_timeout_secs,
                 },
                 Some(global_sem.clone()),
                 &server_cfg.bootstrap_dns,
             )?);
-            let static_ecs = match u.ecs.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(raw) => Some(parse_ecs_cidr(raw, u.ecs_v4_prefix, u.ecs_v6_prefix)?),
-                None => None,
-            };
+            let mut static_ecs_v4 = None;
+            let mut static_ecs_v6 = None;
+            if let Some(raw) = u.ecs.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let cs = parse_ecs_cidr(raw, u.ecs_v4_prefix, u.ecs_v6_prefix)?;
+                match cs.addr() {
+                    IpAddr::V4(_) => static_ecs_v4 = Some(cs),
+                    IpAddr::V6(_) => static_ecs_v6 = Some(cs),
+                }
+            }
+            if let Some(raw) = u.ecs_v4.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let cs = parse_ecs_cidr(raw, u.ecs_v4_prefix, u.ecs_v6_prefix)?;
+                if !cs.addr().is_ipv4() {
+                    return Err(RigelError::Config(format!(
+                        "upstream server '{}': ecs_v4 must be an IPv4 address/CIDR",
+                        u.id
+                    )));
+                }
+                static_ecs_v4 = Some(cs);
+            }
+            if let Some(raw) = u.ecs_v6.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let cs = parse_ecs_cidr(raw, u.ecs_v4_prefix, u.ecs_v6_prefix)?;
+                if !cs.addr().is_ipv6() {
+                    return Err(RigelError::Config(format!(
+                        "upstream server '{}': ecs_v6 must be an IPv6 address/CIDR",
+                        u.id
+                    )));
+                }
+                static_ecs_v6 = Some(cs);
+            }
             let initial_dyn = stashed.get(&u.id).and_then(|st| {
-                let ip: IpAddr = st.active_ip.as_deref()?.parse().ok()?;
-                let prefix = st.active_prefix?;
+                let mut v4 = st
+                    .active_v4
+                    .as_deref()
+                    .and_then(|s| s.parse::<IpAddr>().ok())
+                    .filter(IpAddr::is_ipv4)
+                    .map(|ip| {
+                        let p = st.active_v4_prefix.unwrap_or(u.ecs_v4_prefix).min(32);
+                        ClientSubnet::new(mask_ip(ip, p), p, 0)
+                    });
+                let mut v6 = st
+                    .active_v6
+                    .as_deref()
+                    .and_then(|s| s.parse::<IpAddr>().ok())
+                    .filter(IpAddr::is_ipv6)
+                    .map(|ip| {
+                        let p = st.active_v6_prefix.unwrap_or(u.ecs_v6_prefix).min(128);
+                        ClientSubnet::new(mask_ip(ip, p), p, 0)
+                    });
+                if v4.is_none()
+                    && v6.is_none()
+                    && let (Some(ip_s), Some(p)) = (st.active_ip.as_deref(), st.active_prefix)
+                    && let Ok(ip) = ip_s.parse::<IpAddr>()
+                {
+                    match ip {
+                        IpAddr::V4(_) => v4 = Some(ClientSubnet::new(mask_ip(ip, p.min(32)), p.min(32), 0)),
+                        IpAddr::V6(_) => v6 = Some(ClientSubnet::new(mask_ip(ip, p.min(128)), p.min(128), 0)),
+                    }
+                }
+                if v4.is_none() && v6.is_none() {
+                    return None;
+                }
                 max_rev = max_rev.max(st.revision);
-                Some((ClientSubnet::new(mask_ip(ip, prefix), prefix, 0), st.clone()))
+                Some(DualDynamicEcs {
+                    v4,
+                    v6,
+                    state: st.clone(),
+                })
             });
             slots.push(Arc::new(UpstreamSlot {
                 spec: u.clone(),
                 transport,
-                static_ecs,
+                static_ecs_v4,
+                static_ecs_v6,
                 dynamic_ecs: RwLock::new(initial_dyn),
                 ewma_us: AtomicU64::new(50_000),
                 consecutive_errs: AtomicU32::new(0),
@@ -285,12 +414,7 @@ impl UpstreamGroupResource {
         for slot in self.slots.iter() {
             slot.transport.start_background();
         }
-        let has_probes = self.slots.iter().any(|s| {
-            s.spec
-                .ecs_probe_url
-                .as_deref()
-                .is_some_and(|u| !u.trim().is_empty())
-        });
+        let has_probes = self.slots.iter().any(|s| s.has_any_probes());
         if !has_probes || self.ecs_refresh_secs == 0 {
             return;
         }
@@ -303,24 +427,10 @@ impl UpstreamGroupResource {
         let stop = self.stop_notify.clone();
         let interval = Duration::from_secs(self.ecs_refresh_secs.clamp(30, 86400));
         tokio::spawn(async move {
-            let Ok(client) = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(3))
-                .timeout(Duration::from_secs(5))
-                .redirect(reqwest::redirect::Policy::none())
-                .use_rustls_tls()
-                .build()
-            else {
-                return;
-            };
             while running.load(Ordering::Acquire) {
                 for slot in slots.iter() {
-                    if let Some(url) = slot
-                        .spec
-                        .ecs_probe_url
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        Self::probe_single_egress(&client, slot, &epoch, url, false).await;
+                    if slot.has_any_probes() {
+                        Self::probe_slot_egress(slot, &epoch, false).await;
                     }
                 }
                 tokio::select! {
@@ -363,7 +473,7 @@ impl UpstreamGroupResource {
                 s.dynamic_ecs
                     .read()
                     .ok()
-                    .and_then(|g| g.as_ref().map(|x| x.1.clone()))
+                    .and_then(|g| g.as_ref().map(|x| x.state.clone()))
             })
             .collect();
         serde_json::to_value(items).unwrap_or(serde_json::Value::Null)
@@ -374,110 +484,205 @@ impl UpstreamGroupResource {
         server_id: &str,
         cidr_or_ip: &str,
     ) -> Result<DynamicEcsState> {
+        let cs = parse_ecs_cidr(cidr_or_ip, 24, 56)?;
+        match cs.addr() {
+            IpAddr::V4(_) => self.set_egress_override_dual(server_id, Some(cidr_or_ip), None),
+            IpAddr::V6(_) => self.set_egress_override_dual(server_id, None, Some(cidr_or_ip)),
+        }
+    }
+
+    pub fn set_egress_override_dual(
+        &self,
+        server_id: &str,
+        ipv4: Option<&str>,
+        ipv6: Option<&str>,
+    ) -> Result<DynamicEcsState> {
         let slot = self
             .slots
             .iter()
             .find(|s| s.spec.id == server_id)
             .ok_or_else(|| RigelError::Config(format!("upstream server '{server_id}' not found")))?;
-        let cs = parse_ecs_cidr(cidr_or_ip, slot.spec.ecs_v4_prefix, slot.spec.ecs_v6_prefix)?;
+
+        let new_v4 = match ipv4.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let cs = parse_ecs_cidr(raw, slot.spec.ecs_v4_prefix, slot.spec.ecs_v6_prefix)?;
+                if !cs.addr().is_ipv4() {
+                    return Err(RigelError::Config("ipv4 override must be an IPv4 address/CIDR".into()));
+                }
+                Some(cs)
+            }
+            None => None,
+        };
+        let new_v6 = match ipv6.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let cs = parse_ecs_cidr(raw, slot.spec.ecs_v4_prefix, slot.spec.ecs_v6_prefix)?;
+                if !cs.addr().is_ipv6() {
+                    return Err(RigelError::Config("ipv6 override must be an IPv6 address/CIDR".into()));
+                }
+                Some(cs)
+            }
+            None => None,
+        };
+        if new_v4.is_none() && new_v6.is_none() {
+            return Err(RigelError::Config("provide ipv4 and/or ipv6 address".into()));
+        }
+
         let rev = self.egress_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut guard = slot
+            .dynamic_ecs
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_v4 = guard.as_ref().and_then(|d| d.v4);
+        let prev_v6 = guard.as_ref().and_then(|d| d.v6);
+        let eff_v4 = new_v4.or(prev_v4);
+        let eff_v6 = new_v6.or(prev_v6);
+        let primary = eff_v4.or(eff_v6);
         let state = DynamicEcsState {
             server_id: slot.spec.id.clone(),
-            static_ecs: slot.spec.ecs.clone(),
-            probe_url: slot.spec.ecs_probe_url.clone(),
-            active_ip: Some(cs.addr().to_string()),
-            active_prefix: Some(cs.source_prefix()),
+            static_ecs: slot.spec.ecs_v4.clone().or_else(|| slot.spec.ecs.clone()),
+            probe_url: slot
+                .probe_urls_v4()
+                .first()
+                .cloned()
+                .or_else(|| slot.probe_urls_v6().first().cloned()),
+            active_ip: primary.map(|c| c.addr().to_string()),
+            active_prefix: primary.map(|c| c.source_prefix()),
+            active_v4: eff_v4.map(|c| c.addr().to_string()),
+            active_v4_prefix: eff_v4.map(|c| c.source_prefix()),
+            active_v6: eff_v6.map(|c| c.addr().to_string()),
+            active_v6_prefix: eff_v6.map(|c| c.source_prefix()),
             source: "manual".into(),
             updated_at_unix: unix_now(),
             revision: rev,
             last_error: None,
         };
-        if let Ok(mut guard) = slot.dynamic_ecs.write() {
-            *guard = Some((cs, state.clone()));
-        }
+        *guard = Some(DualDynamicEcs {
+            v4: eff_v4,
+            v6: eff_v6,
+            state: state.clone(),
+        });
         Ok(state)
     }
 
     pub async fn trigger_egress_refresh(&self) -> serde_json::Value {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .use_rustls_tls()
-            .build()
-            .ok();
-        if let Some(client) = client {
-            for slot in self.slots.iter() {
-                if let Some(url) = slot
-                    .spec
-                    .ecs_probe_url
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    Self::probe_single_egress(&client, slot, &self.egress_epoch, url, true).await;
-                }
+        for slot in self.slots.iter() {
+            if slot.has_any_probes() {
+                Self::probe_slot_egress(slot, &self.egress_epoch, true).await;
             }
         }
         self.egress_status()
     }
 
-    async fn probe_single_egress(
-        client: &reqwest::Client,
+    async fn probe_slot_egress(
         slot: &UpstreamSlot,
         epoch: &AtomicU64,
-        url: &str,
         allow_overwrite_manual: bool,
     ) {
         if !allow_overwrite_manual
             && let Ok(guard) = slot.dynamic_ecs.read()
-            && guard.as_ref().is_some_and(|(_, st)| st.source == "manual")
+            && guard.as_ref().is_some_and(|d| d.state.source == "manual")
         {
             return;
         }
         let start_rev = epoch.load(Ordering::Acquire);
-        let mut resp = match client.get(url).send().await {
-            Ok(r) if r.status().is_success() => r,
-            _ => return,
-        };
-        let mut body = Vec::with_capacity(64);
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            if body.len() + chunk.len() > MAX_ECS_PROBE_BODY_BYTES {
-                return;
+        let mut found_v4: Option<ClientSubnet> = None;
+        let mut found_v6: Option<ClientSubnet> = None;
+        let mut last_err: Option<String> = None;
+
+        // Probe IPv4 targets in order (with per-slot egress binding).
+        for url in slot.probe_urls_v4() {
+            match probe_egress_target(&url, slot, false).await {
+                Ok(ip) if classify_ip(ip) == IpClass::Public => {
+                    match ip {
+                        IpAddr::V4(_) => {
+                            let p = slot.spec.ecs_v4_prefix.min(32);
+                            found_v4 = Some(ClientSubnet::new(mask_ip(ip, p), p, 0));
+                            break;
+                        }
+                        IpAddr::V6(_) if slot.probe_urls_v6().is_empty() => {
+                            // Legacy single `ecs_probe_url` returned IPv6 cleanly.
+                            let p = slot.spec.ecs_v6_prefix.min(128);
+                            found_v6 = Some(ClientSubnet::new(mask_ip(ip, p), p, 0));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(ip) => {
+                    last_err = Some(format!("non-public probe IP '{ip}' ignored"));
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
             }
-            body.extend_from_slice(&chunk);
         }
-        let Ok(ip) = String::from_utf8_lossy(&body).trim().parse::<IpAddr>() else {
-            return;
-        };
-        let prefix = match ip {
-            IpAddr::V4(_) => slot.spec.ecs_v4_prefix.min(32),
-            IpAddr::V6(_) => slot.spec.ecs_v6_prefix.min(128),
-        };
-        let cs = ClientSubnet::new(mask_ip(ip, prefix), prefix, 0);
+
+        // Probe IPv6 targets in order (with per-slot IPv6 egress binding).
+        for url in slot.probe_urls_v6() {
+            match probe_egress_target(&url, slot, true).await {
+                Ok(ip @ IpAddr::V6(_)) if classify_ip(ip) == IpClass::Public => {
+                    let p = slot.spec.ecs_v6_prefix.min(128);
+                    found_v6 = Some(ClientSubnet::new(mask_ip(ip, p), p, 0));
+                    break;
+                }
+                Ok(ip) => {
+                    last_err = Some(format!("non-public or non-IPv6 probe IP '{ip}' ignored"));
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+
         if let Ok(mut guard) = slot.dynamic_ecs.write() {
             if !allow_overwrite_manual
-                && guard.as_ref().is_some_and(|(_, st)| st.source == "manual")
+                && guard.as_ref().is_some_and(|d| d.state.source == "manual")
             {
                 return;
             }
-            let existing_rev = guard.as_ref().map(|(_, s)| s.revision).unwrap_or(0);
-            if existing_rev <= start_rev {
+            let existing_rev = guard.as_ref().map(|d| d.state.revision).unwrap_or(0);
+            if existing_rev > start_rev {
+                return;
+            }
+            let prev_v4 = guard.as_ref().and_then(|d| d.v4);
+            let prev_v6 = guard.as_ref().and_then(|d| d.v6);
+            // Retain previous valid subnet on transient probe failure.
+            let eff_v4 = found_v4.or(prev_v4);
+            let eff_v6 = found_v6.or(prev_v6);
+            let primary = eff_v4.or(eff_v6);
+            if found_v4.is_some() || found_v6.is_some() {
                 let new_rev = epoch.fetch_add(1, Ordering::AcqRel) + 1;
-                *guard = Some((
-                    cs,
-                    DynamicEcsState {
+                *guard = Some(DualDynamicEcs {
+                    v4: eff_v4,
+                    v6: eff_v6,
+                    state: DynamicEcsState {
                         server_id: slot.spec.id.clone(),
-                        static_ecs: slot.spec.ecs.clone(),
-                        probe_url: slot.spec.ecs_probe_url.clone(),
-                        active_ip: Some(ip.to_string()),
-                        active_prefix: Some(prefix),
+                        static_ecs: slot.spec.ecs_v4.clone().or_else(|| slot.spec.ecs.clone()),
+                        probe_url: slot
+                            .probe_urls_v4()
+                            .first()
+                            .cloned()
+                            .or_else(|| slot.probe_urls_v6().first().cloned()),
+                        active_ip: primary.map(|c| c.addr().to_string()),
+                        active_prefix: primary.map(|c| c.source_prefix()),
+                        active_v4: eff_v4.map(|c| c.addr().to_string()),
+                        active_v4_prefix: eff_v4.map(|c| c.source_prefix()),
+                        active_v6: eff_v6.map(|c| c.addr().to_string()),
+                        active_v6_prefix: eff_v6.map(|c| c.source_prefix()),
                         source: "probe".into(),
                         updated_at_unix: unix_now(),
                         revision: new_rev,
                         last_error: None,
                     },
-                ));
-                info!(server = %slot.spec.id, ip = %ip, prefix, "updated dynamic ECS");
+                });
+                info!(
+                    server = %slot.spec.id,
+                    v4 = ?eff_v4.map(|c| format!("{}/{}", c.addr(), c.source_prefix())),
+                    v6 = ?eff_v6.map(|c| format!("{}/{}", c.addr(), c.source_prefix())),
+                    "updated dual-stack dynamic ECS"
+                );
+            } else if let Some(d) = guard.as_mut() {
+                d.state.last_error = last_err;
             }
         }
     }
@@ -533,6 +738,7 @@ impl UpstreamGroupResource {
 
         let privacy_zero = self.respect_client_ecs_privacy && ecs_privacy_zero(&ctx.request);
         let question = ctx.first_query().cloned();
+        let qtype = question.as_ref().map(Query::query_type);
         let race_start = Instant::now();
 
         let pending_slots = chosen.clone();
@@ -540,7 +746,7 @@ impl UpstreamGroupResource {
         for (idx, slot) in chosen.into_iter().enumerate() {
             let mut req = ctx.request.clone();
             if !privacy_zero
-                && let Some(cs) = slot.current_ecs()
+                && let Some(cs) = slot.current_ecs_for(qtype)
             {
                 set_ecs(&mut req, Some(cs));
             }
@@ -1042,4 +1248,155 @@ impl QueryNodeHealth {
             if self.is_degraded() { 1 } else { 0 }
         );
     }
+}
+
+/// Probe a single public egress target (`http://`, `https://`, or `dns://host:port/qname`)
+/// bound strictly to the upstream slot's configured `dscp` (`IP_TOS`/`IPV6_TCLASS`),
+/// `so_mark`, `bind_interface`, `bind_ip`, and `bind_ip_v6`.
+async fn probe_egress_target(
+    target: &str,
+    slot: &UpstreamSlot,
+    want_v6: bool,
+) -> std::result::Result<IpAddr, String> {
+    let trimmed = target.trim();
+    if let Some(rest) = trimmed.strip_prefix("dns://") {
+        return probe_egress_via_dns(rest, slot, want_v6).await;
+    }
+    rigel_net::probe_http_egress_ip(
+        trimmed,
+        want_v6,
+        slot.spec.so_mark,
+        slot.spec.dscp,
+        slot.spec.bind_interface.as_deref(),
+        slot.spec.bind_ip.as_deref(),
+        slot.spec.bind_ip_v6.as_deref(),
+    )
+    .await
+}
+
+/// Lightweight UDP DNS echo probe (`dns://208.67.222.222:53/myip.opendns.com` or
+/// `dns://[2620:119:35::35]:53/myip.opendns.com`) with full `SO_BINDTODEVICE`, `SO_MARK`,
+/// and source IP bind support.
+async fn probe_egress_via_dns(
+    rest: &str,
+    slot: &UpstreamSlot,
+    want_v6: bool,
+) -> std::result::Result<IpAddr, String> {
+    let (host_port, qname_raw) = rest
+        .split_once('/')
+        .ok_or_else(|| "dns:// probe requires host:port/qname".to_string())?;
+    let remote: SocketAddr = host_port
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid dns:// probe server '{host_port}'"))?;
+    let qname = parse_fqdn(qname_raw.trim()).map_err(|e| e.to_string())?;
+    let qtype = if want_v6 {
+        RecordType::AAAA
+    } else {
+        RecordType::A
+    };
+
+    let mut req = Message::new();
+    req.set_id((unix_now_ms() & 0xFFFF) as u16);
+    req.set_recursion_desired(true);
+    req.add_query(Query::query(qname, qtype));
+    let wire = encode_message(&req).map_err(|e| e.to_string())?;
+
+    let domain = if remote.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let sock = Socket::new(domain, Type::DGRAM, Some(SockProto::UDP))
+        .map_err(|e| format!("udp probe socket failed: {e}"))?;
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(iface) = slot
+            .spec
+            .bind_interface
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sock.bind_device(Some(iface.as_bytes()))
+                .map_err(|e| format!("SO_BINDTODEVICE '{iface}' failed: {e}"))?;
+        }
+        if let Some(mark) = slot.spec.so_mark {
+            sock.set_mark(mark)
+                .map_err(|e| format!("SO_MARK {mark} failed: {e}"))?;
+        }
+        if let Some(dscp) = slot.spec.dscp {
+            use std::os::fd::AsRawFd;
+            let fd = sock.as_raw_fd();
+            let tos: libc::c_int = ((dscp & 0x3F) as libc::c_int) << 2;
+            unsafe {
+                if remote.is_ipv6() {
+                    let _ = libc::setsockopt(
+                        fd,
+                        libc::IPPROTO_IPV6,
+                        libc::IPV6_TCLASS,
+                        (&tos as *const libc::c_int).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                } else {
+                    let _ = libc::setsockopt(
+                        fd,
+                        libc::IPPROTO_IP,
+                        libc::IP_TOS,
+                        (&tos as *const libc::c_int).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                }
+            }
+        }
+    }
+    let bind_addr: SocketAddr = if remote.is_ipv6() {
+        let ip = slot
+            .spec
+            .bind_ip_v6
+            .as_deref()
+            .and_then(|s| s.trim().parse::<std::net::Ipv6Addr>().ok())
+            .unwrap_or(std::net::Ipv6Addr::UNSPECIFIED);
+        SocketAddr::from((ip, 0))
+    } else {
+        let ip = slot
+            .spec
+            .bind_ip
+            .as_deref()
+            .and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok())
+            .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
+        SocketAddr::from((ip, 0))
+    };
+    sock.bind(&bind_addr.into())
+        .map_err(|e| format!("udp probe bind failed: {e}"))?;
+    sock.set_nonblocking(true)
+        .map_err(|e| format!("udp probe nonblocking failed: {e}"))?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    let udp = tokio::net::UdpSocket::from_std(std_sock)
+        .map_err(|e| format!("tokio udp probe failed: {e}"))?;
+
+    udp.send_to(&wire, remote)
+        .await
+        .map_err(|e| format!("dns probe send failed: {e}"))?;
+    let mut buf = [0u8; 1500];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(3), udp.recv_from(&mut buf))
+        .await
+        .map_err(|_| "dns probe timeout".to_string())?
+        .map_err(|e| format!("dns probe recv failed: {e}"))?;
+    let msg = decode_message(&buf[..n]).map_err(|e| e.to_string())?;
+    if let Some(ip) = extract_answer_ips(&msg).into_iter().next() {
+        return Ok(ip);
+    }
+    // Also support TXT echo responses (e.g. `o-o.myaddr.l.google.com` or `whoami.ds.akahelp.net`).
+    for rec in msg.answers() {
+        if let rigel_proto::RData::TXT(txt) = rec.data() {
+            let s = txt.to_string();
+            for token in s.split(|c: char| c.is_whitespace() || c == '"') {
+                if let Ok(ip) = token.trim().parse::<IpAddr>() {
+                    return Ok(ip);
+                }
+            }
+        }
+    }
+    Err("dns probe response contained no IP address".into())
 }

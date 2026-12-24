@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use crate::context::Protocol;
 use crate::error::{Result, RigelError};
 
-pub const CONFIG_SCHEMA_VERSION: &str = "0.2.0";
+pub const CONFIG_SCHEMA_VERSION: &str = "0.3.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RigelConfig {
@@ -227,6 +227,10 @@ pub struct UpstreamServerConfig {
     pub timeout_secs: u64,
     #[serde(default)]
     pub so_mark: Option<u32>,
+    /// Optional IP DSCP marking (`0..=63`, sets `IP_TOS` on IPv4 and `IPV6_TCLASS` on IPv6)
+    /// for cross-device policy routing on gateways such as RouterOS.
+    #[serde(default)]
+    pub dscp: Option<u8>,
     /// Optional proxy URL: `socks5://[user:pass@]host:port` or `http://[user:pass@]host:port`.
     #[serde(default)]
     pub proxy: Option<String>,
@@ -236,10 +240,27 @@ pub struct UpstreamServerConfig {
     /// Optional explicit source IPv4/IPv6 bind address.
     #[serde(default)]
     pub bind_ip: Option<String>,
+    /// Optional explicit source IPv6 bind address (used by IPv6 ECS probes when dual-stack).
+    #[serde(default)]
+    pub bind_ip_v6: Option<String>,
+    /// Legacy single-stack static ECS (auto-classified into IPv4 or IPv6).
     #[serde(default)]
     pub ecs: Option<String>,
+    /// Explicit static IPv4 ECS CIDR/IP (e.g. `113.108.81.0/24`).
+    #[serde(default)]
+    pub ecs_v4: Option<String>,
+    /// Explicit static IPv6 ECS CIDR/IP (e.g. `240e:3b0::/56`).
+    #[serde(default)]
+    pub ecs_v6: Option<String>,
+    /// Legacy single ECS probe URL.
     #[serde(default)]
     pub ecs_probe_url: Option<String>,
+    /// Multi-fallback IPv4 ECS probe targets (`https://...`, `http://...`, or `dns://host:port/qname`).
+    #[serde(default)]
+    pub ecs_probe_urls_v4: Vec<String>,
+    /// Multi-fallback IPv6 ECS probe targets (`https://...`, `http://...`, or `dns://[host]:port/qname`).
+    #[serde(default)]
+    pub ecs_probe_urls_v6: Vec<String>,
     #[serde(default = "default_v4_ecs_prefix")]
     pub ecs_v4_prefix: u8,
     #[serde(default = "default_v6_ecs_prefix")]
@@ -849,11 +870,20 @@ pub enum NodeConfig {
         call_subflow_id: Option<String>,
     },
     Respond {
-        /// "passthrough" | "local_dns" | "reject" | "black_hole" | "static_rr" | "adblock_rewrite" | "drop"
+        /// "passthrough" | "local_dns" | "auth_zone" | "reject" | "black_hole" | "static_rr" | "adblock_rewrite" | "drop"
         #[serde(default = "default_respond_mode")]
         mode: String,
         #[serde(default)]
         local_dns_id: Option<String>,
+        /// Optional list of authoritative zone IDs to serve (empty = match all enabled zones by longest suffix).
+        #[serde(default)]
+        auth_zone_ids: Vec<String>,
+        /// When true, sets `RA=0` and returns REFUSED for queries outside authoritative zones (pure authoritative mode).
+        #[serde(default)]
+        authoritative_only: bool,
+        /// Optional GeoDNS view mapping (`view_name` -> `ip_set_id`, e.g. `"ct" -> "ip_ct"`).
+        #[serde(default)]
+        view_ip_sets: HashMap<String, String>,
         #[serde(default)]
         adblock_id: Option<String>,
         #[serde(default)]

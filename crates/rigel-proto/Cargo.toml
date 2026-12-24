@@ -5,9 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 hickory-proto.workspace = true
 ipnet.workspace = true
+ring.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
 serde.workspace = true

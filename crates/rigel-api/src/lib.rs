@@ -14,7 +14,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use base64::Engine;
 use futures::stream;
@@ -22,7 +22,9 @@ use rigel_core::{
     ApiAuthConfig, ApiConfig, ApiTokenConfig, IngressMeta, LogBuffer, Protocol, QueryContext,
     Result, RigelConfig, RigelError, RuntimeManager, build_schema_catalog,
 };
-use rigel_engine::{ClassifierOverrides, RecordQueryFilter, RigelEngine};
+use rigel_engine::{
+    AuthRrRow, AuthTsigKeyRow, AuthZoneRow, ClassifierOverrides, RecordQueryFilter, RigelEngine,
+};
 use rigel_net::ListenerHost;
 use rigel_proto::{
     Edns, Message, Query, RecordType, extract_answer_ips, finalize_response, get_ede_codes,
@@ -215,6 +217,21 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
             "/resources/log-stores/{id}/stream",
             get(log_store_stream),
         )
+        // Authoritative DNS zones & TSIG management
+        .route("/auth-zones", get(auth_zones_list).post(auth_zones_upsert))
+        .route("/auth-zones/{id}", delete(auth_zones_delete))
+        .route("/auth-zones/{id}/records", put(auth_zones_replace_records))
+        .route("/auth-zones/{id}/import", post(auth_zones_import))
+        .route("/auth-zones/{id}/export", get(auth_zones_export))
+        .route("/auth-zones/{id}/revisions", get(auth_zones_revisions))
+        .route("/auth-zones/{id}/rollback", post(auth_zones_rollback))
+        .route("/auth-zones/{id}/notify", post(auth_zones_notify))
+        .route("/auth-zones/{id}/refresh", post(auth_zones_refresh))
+        .route(
+            "/auth-tsig-keys",
+            get(auth_tsig_list).post(auth_tsig_upsert),
+        )
+        .route("/auth-tsig-keys/{name}", delete(auth_tsig_delete))
         .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
         .layer(middleware::from_fn(no_store_middleware))
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
@@ -1282,6 +1299,10 @@ async fn dns_test(State(state): State<Arc<ApiState>>, Json(body): Json<DnsTestBo
                 rigel_proto::make_response(&req, rigel_proto::ResponseCode::NoError)
             });
             finalize_response(&req, &mut resp);
+            if let Some((aa, ra)) = ctx.authoritative_flags {
+                resp.set_authoritative(aa);
+                resp.set_recursion_available(ra);
+            }
             let answers: Vec<serde_json::Value> = resp
                 .answers()
                 .iter()
@@ -1299,6 +1320,8 @@ async fn dns_test(State(state): State<Arc<ApiState>>, Json(body): Json<DnsTestBo
                 "workflow": workflow_id,
                 "dropped": false,
                 "rcode": rigel_proto::response_code_mnemonic(resp.response_code()),
+                "aa": resp.authoritative(),
+                "ra": resp.recursion_available(),
                 "answers": answers,
                 "ips": extract_answer_ips(&resp).into_iter().map(|i| i.to_string()).collect::<Vec<_>>(),
                 "upstream": ctx.upstream_id.as_deref(),
@@ -1342,6 +1365,10 @@ struct EgressPostBody {
     server_id: Option<String>,
     #[serde(default)]
     ip: Option<String>,
+    #[serde(default)]
+    ipv4: Option<String>,
+    #[serde(default)]
+    ipv6: Option<String>,
 }
 
 async fn upstream_egress_post(
@@ -1357,18 +1384,30 @@ async fn upstream_egress_post(
         return json_err(StatusCode::NOT_FOUND, format!("upstream '{id}' not found"));
     };
 
-    if body.action.as_deref() == Some("refresh") || (body.server_id.is_none() && body.ip.is_none()) {
+    if body.action.as_deref() == Some("refresh")
+        || (body.server_id.is_none()
+            && body.ip.is_none()
+            && body.ipv4.is_none()
+            && body.ipv6.is_none())
+    {
         let status = up.trigger_egress_refresh().await;
         return Json(serde_json::json!({ "ok": true, "egress": status })).into_response();
     }
 
-    let (Some(server_id), Some(ip)) = (body.server_id, body.ip) else {
+    let Some(server_id) = body.server_id else {
         return json_err(
             StatusCode::BAD_REQUEST,
-            "provide either action='refresh' or both server_id and ip",
+            "provide either action='refresh' or server_id with ip/ipv4/ipv6",
         );
     };
-    match up.set_egress_override(&server_id, &ip) {
+    let res = if body.ipv4.is_some() || body.ipv6.is_some() {
+        up.set_egress_override_dual(&server_id, body.ipv4.as_deref(), body.ipv6.as_deref())
+    } else if let Some(ip) = body.ip.as_deref() {
+        up.set_egress_override(&server_id, ip)
+    } else {
+        return json_err(StatusCode::BAD_REQUEST, "missing ip, ipv4, or ipv6");
+    };
+    match res {
         Ok(st) => Json(serde_json::json!({ "ok": true, "state": st })).into_response(),
         Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
@@ -1891,6 +1930,251 @@ async fn log_store_stream(
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
+}
+
+// ============================================================================
+// Authoritative DNS Zones & TSIG Management API
+// ============================================================================
+
+async fn auth_zones_list(State(state): State<Arc<ApiState>>) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    if !engine.resources.auth_zones.has_store() {
+        return Json(serde_json::json!({ "storage_ready": false, "items": [] })).into_response();
+    }
+    match engine.resources.auth_zones.list_bundles().await {
+        Ok(items) => Json(serde_json::json!({ "storage_ready": true, "items": items })).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn auth_zones_upsert(
+    State(state): State<Arc<ApiState>>,
+    Json(zone): Json<AuthZoneRow>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    match engine.resources.auth_zones.upsert_zone(&zone).await {
+        Ok(saved) => Json(serde_json::json!({ "ok": true, "zone": saved })).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn auth_zones_delete(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    match engine.resources.auth_zones.delete_zone(&id).await {
+        Ok(deleted) => Json(serde_json::json!({ "ok": true, "deleted": deleted })).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct AuthRecordsPutBody {
+    records: Vec<AuthRrRow>,
+}
+
+async fn auth_zones_replace_records(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<AuthRecordsPutBody>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    match engine
+        .resources
+        .auth_zones
+        .replace_records(&id, &body.records, "api", "admin")
+        .await
+    {
+        Ok(serial) => Json(serde_json::json!({
+            "ok": true,
+            "serial": serial,
+            "count": body.records.len(),
+        }))
+        .into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct AuthImportBody {
+    zone_text: String,
+}
+
+async fn auth_zones_import(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<AuthImportBody>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    match engine
+        .resources
+        .auth_zones
+        .import_bind_zone(&id, &body.zone_text, "admin")
+        .await
+    {
+        Ok((serial, count)) => Json(serde_json::json!({
+            "ok": true,
+            "serial": serial,
+            "imported": count,
+        }))
+        .into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn auth_zones_export(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    match engine.resources.auth_zones.export_bind_zone(&id).await {
+        Ok(text) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            text,
+        )
+            .into_response(),
+        Err(e) => json_err(StatusCode::NOT_FOUND, e.to_string()),
+    }
+}
+
+async fn auth_zones_revisions(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(id): AxumPath<String>,
+    AxumQuery(q): AxumQuery<LimitQuery>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    match engine
+        .resources
+        .auth_zones
+        .list_revisions(&id, q.limit.clamp(1, 200))
+        .await
+    {
+        Ok(items) => Json(serde_json::json!({ "items": items })).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct AuthRollbackBody {
+    serial: u32,
+}
+
+async fn auth_zones_rollback(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<AuthRollbackBody>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    match engine
+        .resources
+        .auth_zones
+        .rollback_zone(&id, body.serial, "admin")
+        .await
+    {
+        Ok(new_serial) => Json(serde_json::json!({ "ok": true, "serial": new_serial })).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn auth_zones_notify(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    match engine.resources.auth_zones.notify_zone_now(&id).await {
+        Ok(sent) => Json(serde_json::json!({ "ok": true, "notified": sent })).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn auth_zones_refresh(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    match engine.resources.auth_zones.pull_secondary_zone(&id).await {
+        Ok((serial, count)) => Json(serde_json::json!({
+            "ok": true,
+            "serial": serial,
+            "records": count,
+        }))
+        .into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn auth_tsig_list(State(state): State<Arc<ApiState>>) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    if !engine.resources.auth_zones.has_store() {
+        return Json(serde_json::json!({ "items": [] })).into_response();
+    }
+    match engine.resources.auth_zones.list_tsig_keys().await {
+        Ok(items) => Json(serde_json::json!({ "items": items })).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn auth_tsig_upsert(
+    State(state): State<Arc<ApiState>>,
+    Json(key): Json<AuthTsigKeyRow>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    match engine.resources.auth_zones.upsert_tsig_key(&key).await {
+        Ok(saved) => Json(serde_json::json!({ "ok": true, "key": saved })).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn auth_tsig_delete(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    let rt = state.manager.current();
+    let Some(engine) = engine_ref(&rt) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "engine unavailable");
+    };
+    match engine.resources.auth_zones.delete_tsig_key(&name).await {
+        Ok(deleted) => Json(serde_json::json!({ "ok": true, "deleted": deleted })).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
 }
 
 // ============================================================================

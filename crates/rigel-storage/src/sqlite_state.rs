@@ -14,6 +14,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 
+use crate::auth_store::{
+    AuthRrRow, AuthTsigKeyRow, AuthZoneBundle, AuthZoneRevisionRow, AuthZoneRow, exec_delete_tsig_key,
+    exec_delete_zone, exec_replace_zone_rrsets, exec_rollback_zone, exec_upsert_tsig_key,
+    exec_upsert_zone, init_auth_schema, read_all_bundles, read_tsig_keys, read_zone_revisions,
+};
 use crate::{
     HourlyStatDelta, HourlyStatRow, RouteChainRow, RouteMutation, SqliteMemoryProfile, StateStore,
     detect_sqlite_memory_profile, reverse_domain,
@@ -23,6 +28,24 @@ enum WriteCmd {
     UpsertHourly(Vec<HourlyStatDelta>, oneshot::Sender<Result<()>>),
     ApplyRoutes(Vec<RouteMutation>, oneshot::Sender<Result<()>>),
     PruneClosed(i64, oneshot::Sender<Result<u64>>),
+    UpsertAuthZone(AuthZoneRow, oneshot::Sender<Result<AuthZoneRow>>),
+    DeleteAuthZone(String, oneshot::Sender<Result<bool>>),
+    ReplaceAuthRrsets {
+        zone_id: String,
+        records: Vec<AuthRrRow>,
+        explicit_serial: Option<u32>,
+        source: String,
+        actor: String,
+        reply: oneshot::Sender<Result<u32>>,
+    },
+    RollbackAuthZone {
+        zone_id: String,
+        target_serial: u32,
+        actor: String,
+        reply: oneshot::Sender<Result<u32>>,
+    },
+    UpsertTsigKey(AuthTsigKeyRow, oneshot::Sender<Result<AuthTsigKeyRow>>),
+    DeleteTsigKey(String, oneshot::Sender<Result<bool>>),
     Checkpoint(oneshot::Sender<()>),
 }
 
@@ -79,6 +102,56 @@ impl SqliteStateStore {
                         }
                         WriteCmd::PruneClosed(older_than_ms, reply) => {
                             let res = exec_prune_closed(&conn, older_than_ms);
+                            let _ = reply.send(res);
+                        }
+                        WriteCmd::UpsertAuthZone(zone, reply) => {
+                            let res = exec_upsert_zone(&mut conn, &zone);
+                            ops_since_ckpt += 1;
+                            let _ = reply.send(res);
+                        }
+                        WriteCmd::DeleteAuthZone(id, reply) => {
+                            let res = exec_delete_zone(&mut conn, &id);
+                            ops_since_ckpt += 1;
+                            let _ = reply.send(res);
+                        }
+                        WriteCmd::ReplaceAuthRrsets {
+                            zone_id,
+                            records,
+                            explicit_serial,
+                            source,
+                            actor,
+                            reply,
+                        } => {
+                            let res = exec_replace_zone_rrsets(
+                                &mut conn,
+                                &zone_id,
+                                &records,
+                                explicit_serial,
+                                &source,
+                                &actor,
+                            );
+                            ops_since_ckpt += records.len() as u64 + 1;
+                            let _ = reply.send(res);
+                        }
+                        WriteCmd::RollbackAuthZone {
+                            zone_id,
+                            target_serial,
+                            actor,
+                            reply,
+                        } => {
+                            let res =
+                                exec_rollback_zone(&mut conn, &zone_id, target_serial, &actor);
+                            ops_since_ckpt += 1;
+                            let _ = reply.send(res);
+                        }
+                        WriteCmd::UpsertTsigKey(key, reply) => {
+                            let res = exec_upsert_tsig_key(&mut conn, &key);
+                            ops_since_ckpt += 1;
+                            let _ = reply.send(res);
+                        }
+                        WriteCmd::DeleteTsigKey(name, reply) => {
+                            let res = exec_delete_tsig_key(&mut conn, &name);
+                            ops_since_ckpt += 1;
                             let _ = reply.send(res);
                         }
                         WriteCmd::Checkpoint(reply) => {
@@ -198,7 +271,8 @@ fn init_state_schema(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_route_domain_hist
            ON domain_route_chain(rev_domain, valid_from DESC);",
     )
-    .map_err(|e| RigelError::Runtime(format!("init state.db schema failed: {e}")))
+    .map_err(|e| RigelError::Runtime(format!("init state.db schema failed: {e}")))?;
+    init_auth_schema(conn)
 }
 
 fn exec_upsert_hourly(conn: &mut Connection, buckets: &[HourlyStatDelta]) -> Result<()> {
@@ -636,6 +710,128 @@ impl StateStore for SqliteStateStore {
             .map_err(|_| RigelError::Runtime("state.db writer closed".into()))?;
         reply_rx
             .await
+            .map_err(|_| RigelError::Runtime("state.db writer dropped reply".into()))?
+    }
+
+    async fn list_auth_bundles(&self) -> Result<Vec<AuthZoneBundle>> {
+        let path = self.db_path.clone();
+        let profile = self.profile;
+        tokio::task::spawn_blocking(move || {
+            let conn = open_ro_conn(&path, profile)?;
+            read_all_bundles(&conn)
+        })
+        .await
+        .map_err(|e| RigelError::Runtime(format!("join error: {e}")))?
+    }
+
+    async fn upsert_auth_zone(&self, zone: &AuthZoneRow) -> Result<AuthZoneRow> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(WriteCmd::UpsertAuthZone(zone.clone(), tx))
+            .await
+            .map_err(|_| RigelError::Runtime("state.db writer closed".into()))?;
+        rx.await
+            .map_err(|_| RigelError::Runtime("state.db writer dropped reply".into()))?
+    }
+
+    async fn delete_auth_zone(&self, zone_id: &str) -> Result<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(WriteCmd::DeleteAuthZone(zone_id.to_string(), tx))
+            .await
+            .map_err(|_| RigelError::Runtime("state.db writer closed".into()))?;
+        rx.await
+            .map_err(|_| RigelError::Runtime("state.db writer dropped reply".into()))?
+    }
+
+    async fn replace_auth_rrsets(
+        &self,
+        zone_id: &str,
+        records: &[AuthRrRow],
+        explicit_serial: Option<u32>,
+        source: &str,
+        actor: &str,
+    ) -> Result<u32> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(WriteCmd::ReplaceAuthRrsets {
+                zone_id: zone_id.to_string(),
+                records: records.to_vec(),
+                explicit_serial,
+                source: source.to_string(),
+                actor: actor.to_string(),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| RigelError::Runtime("state.db writer closed".into()))?;
+        rx.await
+            .map_err(|_| RigelError::Runtime("state.db writer dropped reply".into()))?
+    }
+
+    async fn list_auth_revisions(
+        &self,
+        zone_id: &str,
+        limit: usize,
+    ) -> Result<Vec<AuthZoneRevisionRow>> {
+        let path = self.db_path.clone();
+        let profile = self.profile;
+        let zid = zone_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = open_ro_conn(&path, profile)?;
+            read_zone_revisions(&conn, &zid, limit)
+        })
+        .await
+        .map_err(|e| RigelError::Runtime(format!("join error: {e}")))?
+    }
+
+    async fn rollback_auth_zone(
+        &self,
+        zone_id: &str,
+        target_serial: u32,
+        actor: &str,
+    ) -> Result<u32> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(WriteCmd::RollbackAuthZone {
+                zone_id: zone_id.to_string(),
+                target_serial,
+                actor: actor.to_string(),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| RigelError::Runtime("state.db writer closed".into()))?;
+        rx.await
+            .map_err(|_| RigelError::Runtime("state.db writer dropped reply".into()))?
+    }
+
+    async fn list_tsig_keys(&self) -> Result<Vec<AuthTsigKeyRow>> {
+        let path = self.db_path.clone();
+        let profile = self.profile;
+        tokio::task::spawn_blocking(move || {
+            let conn = open_ro_conn(&path, profile)?;
+            read_tsig_keys(&conn)
+        })
+        .await
+        .map_err(|e| RigelError::Runtime(format!("join error: {e}")))?
+    }
+
+    async fn upsert_tsig_key(&self, key: &AuthTsigKeyRow) -> Result<AuthTsigKeyRow> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(WriteCmd::UpsertTsigKey(key.clone(), tx))
+            .await
+            .map_err(|_| RigelError::Runtime("state.db writer closed".into()))?;
+        rx.await
+            .map_err(|_| RigelError::Runtime("state.db writer dropped reply".into()))?
+    }
+
+    async fn delete_tsig_key(&self, name: &str) -> Result<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(WriteCmd::DeleteTsigKey(name.to_string(), tx))
+            .await
+            .map_err(|_| RigelError::Runtime("state.db writer closed".into()))?;
+        rx.await
             .map_err(|_| RigelError::Runtime("state.db writer dropped reply".into()))?
     }
 }

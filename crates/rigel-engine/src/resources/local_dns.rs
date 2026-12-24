@@ -7,7 +7,7 @@
 //! - RFC 6303 private PTR & unqualified hostname leak shield
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -237,6 +237,59 @@ impl LocalTable {
                         last_seen_unix: now,
                     }
                 });
+        }
+        // Also ingest Linux IPv6 NDP neighbors (`ip -6 neigh show`) and link via MAC address.
+        if let Ok(out) = std::process::Command::new("ip")
+            .args(["-6", "neigh", "show"])
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() < 5 {
+                    continue;
+                }
+                let Ok(ip @ IpAddr::V6(_)) = parts[0].parse::<IpAddr>() else {
+                    continue;
+                };
+                if ip.is_multicast() || ip.is_loopback() {
+                    continue;
+                }
+                let Some(ll_idx) = parts.iter().position(|&p| p == "lladdr") else {
+                    continue;
+                };
+                let Some(mac_raw) = parts.get(ll_idx + 1) else {
+                    continue;
+                };
+                let state = parts.last().copied().unwrap_or("");
+                if matches!(state, "FAILED" | "INCOMPLETE") {
+                    continue;
+                }
+                let mac = mac_raw.to_ascii_lowercase();
+                let ip = canonicalize_ip(ip);
+                self.devices
+                    .entry(ip)
+                    .and_modify(|d| {
+                        if d.mac.is_none() {
+                            d.mac = Some(mac.clone());
+                        }
+                        d.last_seen_unix = now;
+                    })
+                    .or_insert_with(|| {
+                        let hostname = mac_to_name
+                            .get(&mac)
+                            .cloned()
+                            .unwrap_or_else(|| ip.to_string());
+                        DeviceProfile {
+                            ip: ip.to_string(),
+                            hostname,
+                            mac: Some(mac),
+                            source: "ndp".into(),
+                            last_seen_unix: now,
+                        }
+                    });
+            }
         }
     }
 
@@ -577,11 +630,27 @@ impl LocalDnsResource {
                 self.running.clone(),
                 self.stop_notify.clone(),
             );
+            spawn_multicast_sniffer_v6(
+                "mdns",
+                Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb),
+                5353,
+                self.discovered.clone(),
+                self.running.clone(),
+                self.stop_notify.clone(),
+            );
         }
         if self.cfg.enable_llmnr {
             spawn_multicast_sniffer(
                 "llmnr",
                 Ipv4Addr::new(224, 0, 0, 252),
+                5355,
+                self.discovered.clone(),
+                self.running.clone(),
+                self.stop_notify.clone(),
+            );
+            spawn_multicast_sniffer_v6(
+                "llmnr",
+                Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 3),
                 5355,
                 self.discovered.clone(),
                 self.running.clone(),
@@ -628,6 +697,79 @@ fn spawn_multicast_sniffer(
     }
     if let Err(e) = sock.join_multicast_v4(&mcast_ip, &Ipv4Addr::UNSPECIFIED) {
         warn!(source = source_name, error = %e, "failed to join discovery multicast group");
+        return;
+    }
+    if sock.set_nonblocking(true).is_err() {
+        return;
+    }
+    let std_sock: std::net::UdpSocket = sock.into();
+    let Ok(udp) = UdpSocket::from_std(std_sock) else {
+        return;
+    };
+
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while running.load(Ordering::Acquire) {
+            tokio::select! {
+                _ = stop.notified() => break,
+                res = tokio::time::timeout(Duration::from_secs(5), udp.recv_from(&mut buf)) => {
+                    let Ok(Ok((n, _peer))) = res else { continue };
+                    let Ok(msg) = decode_message(&buf[..n]) else { continue };
+                    let now = unix_now();
+                    for rec in msg.answers().iter().chain(msg.additionals().iter()) {
+                        let name = normalize_domain(&rec.name().to_ascii());
+                        if name.is_empty() || name.starts_with('_') {
+                            continue;
+                        }
+                        let ip = match rec.data() {
+                            RData::A(a) => IpAddr::V4(a.0),
+                            RData::AAAA(aaaa) => IpAddr::V6(aaaa.0),
+                            _ => continue,
+                        };
+                        let ip = canonicalize_ip(ip);
+                        if let Ok(mut g) = discovered.write()
+                            && (g.len() < 4096 || g.contains_key(&ip))
+                        {
+                            g.insert(
+                                ip,
+                                DeviceProfile {
+                                    ip: ip.to_string(),
+                                    hostname: name,
+                                    mac: None,
+                                    source: source_name.into(),
+                                    last_seen_unix: now,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn spawn_multicast_sniffer_v6(
+    source_name: &'static str,
+    mcast_ip: Ipv6Addr,
+    port: u16,
+    discovered: Arc<RwLock<HashMap<IpAddr, DeviceProfile>>>,
+    running: Arc<AtomicBool>,
+    stop: Arc<Notify>,
+) {
+    let Ok(sock) = Socket::new(Domain::IPV6, Type::DGRAM, Some(SockProto::UDP)) else {
+        return;
+    };
+    let _ = sock.set_only_v6(true);
+    let _ = sock.set_reuse_address(true);
+    #[cfg(unix)]
+    let _ = sock.set_reuse_port(true);
+    let bind_addr = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+    if sock.bind(&bind_addr.into()).is_err() {
+        debug!(source = source_name, port, "passive IPv6 multicast discovery socket bind skipped");
+        return;
+    }
+    if let Err(e) = sock.join_multicast_v6(&mcast_ip, 0) {
+        debug!(source = source_name, error = %e, "IPv6 multicast join skipped (no IPv6 LAN iface)");
         return;
     }
     if sock.set_nonblocking(true).is_err() {

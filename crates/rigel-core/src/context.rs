@@ -159,6 +159,8 @@ pub struct QueryContext {
     pub skip_parent_cache: bool,
     /// Set by `Respond(drop)` or RRL silent drop on UDP.
     pub drop_response: bool,
+    /// Optional authoritative header override `(AA, RA)` applied after `finalize_response`.
+    pub authoritative_flags: Option<(bool, bool)>,
     pub recursion_depth: u8,
     pub marks: AHashSet<u32>,
     pub cache_hit: bool,
@@ -191,6 +193,7 @@ impl QueryContext {
             client_scoped: false,
             skip_parent_cache: false,
             drop_response: false,
+            authoritative_flags: None,
             recursion_depth: 0,
             marks: AHashSet::new(),
             cache_hit: false,
@@ -239,6 +242,7 @@ impl QueryContext {
         self.route_label = branch.route_label;
         self.blocked = branch.blocked;
         self.drop_response = branch.drop_response;
+        self.authoritative_flags = branch.authoritative_flags;
         self.client_scoped |= branch.client_scoped;
         self.skip_parent_cache |= branch.skip_parent_cache;
         if self.trace_enabled {
@@ -278,6 +282,7 @@ impl QueryContext {
         self.wire_rcode = None;
         self.wire_answer_summary = None;
         self.drop_response = false;
+        self.authoritative_flags = None;
     }
 
     #[inline]

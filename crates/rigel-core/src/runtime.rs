@@ -180,6 +180,10 @@ impl Runtime {
                     .take()
                     .unwrap_or_else(|| make_response(&request, ResponseCode::NoError));
                 finalize_response(&request, &mut resp);
+                if let Some((aa, ra)) = ctx.authoritative_flags {
+                    resp.set_authoritative(aa);
+                    resp.set_recursion_available(ra);
+                }
                 inflight.finish_with_rcode(start.elapsed(), &ctx, resp.response_code(), false);
                 DnsReply::Message(resp)
             }

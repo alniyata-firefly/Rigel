@@ -443,18 +443,50 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                     },
                     {
                       title: '服务器节点',
-                      render: (_, r) => (
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                          {r.servers.map((s) => (
-                            <div key={s.id} className="mono" style={{ fontSize: 12 }}>
-                              {s.addr}
-                              {s.proxy && <Tag style={{ marginLeft: 6 }}>出站代理</Tag>}
-                              {s.bind_interface && <Tag style={{ marginLeft: 4 }}>{s.bind_interface}</Tag>}
-                              {s.ecs_probe_url && <Tag color="blue" style={{ marginLeft: 4 }}>动态 ECS</Tag>}
-                            </div>
-                          ))}
-                        </div>
-                      ),
+                      render: (_, r) => {
+                        const st = upStatusMap.get(r.id);
+                        return (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                            {r.servers.map((s) => {
+                              const eg = st?.egress.find((e) => e.server_id === s.id);
+                              const hasDynEcs =
+                                Boolean(s.ecs_probe_url) ||
+                                Boolean(s.ecs_probe_urls_v4?.length) ||
+                                Boolean(s.ecs_probe_urls_v6?.length);
+                              return (
+                                <div key={s.id} className="mono" style={{ fontSize: 12 }}>
+                                  {s.addr}
+                                  {s.proxy && <Tag style={{ marginLeft: 6 }}>出站代理</Tag>}
+                                  {s.dscp != null && (
+                                    <Tag color="purple" style={{ marginLeft: 4 }}>
+                                      DSCP {s.dscp}
+                                    </Tag>
+                                  )}
+                                  {s.so_mark != null && (
+                                    <Tag style={{ marginLeft: 4 }}>MARK {s.so_mark}</Tag>
+                                  )}
+                                  {s.bind_interface && <Tag style={{ marginLeft: 4 }}>{s.bind_interface}</Tag>}
+                                  {hasDynEcs && (
+                                    <Tag color="blue" style={{ marginLeft: 4 }}>
+                                      双栈 ECS
+                                    </Tag>
+                                  )}
+                                  {eg?.active_v4 && (
+                                    <Tag color="geekblue" style={{ marginLeft: 4 }}>
+                                      v4:{eg.active_v4}/{eg.active_v4_prefix ?? 24}
+                                    </Tag>
+                                  )}
+                                  {eg?.active_v6 && (
+                                    <Tag color="cyan" style={{ marginLeft: 4 }}>
+                                      v6:{eg.active_v6}/{eg.active_v6_prefix ?? 56}
+                                    </Tag>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        );
+                      },
                     },
                     {
                       title: '平均响应延迟',
@@ -1693,6 +1725,33 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                       setUpModal({ open: true, editing: { ...upModal.editing!, servers: next } });
                     }}
                   />
+                  <InputNumber
+                    size="small"
+                    style={{ width: 120 }}
+                    min={0}
+                    max={63}
+                    addonBefore="DSCP"
+                    placeholder="0-63"
+                    value={srv.dscp ?? undefined}
+                    onChange={(v) => {
+                      const next = [...upModal.editing!.servers];
+                      next[idx] = { ...srv, dscp: v ?? null };
+                      setUpModal({ open: true, editing: { ...upModal.editing!, servers: next } });
+                    }}
+                  />
+                  <InputNumber
+                    size="small"
+                    style={{ width: 145 }}
+                    min={0}
+                    addonBefore="MARK"
+                    placeholder="SO_MARK"
+                    value={srv.so_mark ?? undefined}
+                    onChange={(v) => {
+                      const next = [...upModal.editing!.servers];
+                      next[idx] = { ...srv, so_mark: v ?? null };
+                      setUpModal({ open: true, editing: { ...upModal.editing!, servers: next } });
+                    }}
+                  />
                   <Input
                     size="small"
                     style={{ width: 130 }}
@@ -1707,7 +1766,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   <Input
                     size="small"
                     style={{ width: 140 }}
-                    placeholder="出站源 IP"
+                    placeholder="出站源 IPv4"
                     value={srv.bind_ip ?? ''}
                     onChange={(e) => {
                       const next = [...upModal.editing!.servers];
@@ -1715,27 +1774,70 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                       setUpModal({ open: true, editing: { ...upModal.editing!, servers: next } });
                     }}
                   />
+                  <Input
+                    size="small"
+                    style={{ width: 165 }}
+                    placeholder="出站源 IPv6"
+                    value={srv.bind_ip_v6 ?? ''}
+                    onChange={(e) => {
+                      const next = [...upModal.editing!.servers];
+                      next[idx] = { ...srv, bind_ip_v6: e.target.value || null };
+                      setUpModal({ open: true, editing: { ...upModal.editing!, servers: next } });
+                    }}
+                  />
                 </Space>
                 <Space wrap>
                   <Input
                     size="small"
-                    style={{ width: 200 }}
-                    placeholder="静态 ECS 子网"
-                    value={srv.ecs ?? ''}
+                    style={{ width: 170 }}
+                    placeholder="静态 IPv4 ECS"
+                    value={srv.ecs_v4 ?? srv.ecs ?? ''}
                     onChange={(e) => {
                       const next = [...upModal.editing!.servers];
-                      next[idx] = { ...srv, ecs: e.target.value.trim() || null };
+                      next[idx] = { ...srv, ecs_v4: e.target.value.trim() || null, ecs: null };
                       setUpModal({ open: true, editing: { ...upModal.editing!, servers: next } });
                     }}
                   />
                   <Input
                     size="small"
-                    style={{ width: 295 }}
-                    placeholder="出口 IP 探测 URL"
-                    value={srv.ecs_probe_url ?? ''}
+                    style={{ width: 205 }}
+                    placeholder="静态 IPv6 ECS"
+                    value={srv.ecs_v6 ?? ''}
                     onChange={(e) => {
                       const next = [...upModal.editing!.servers];
-                      next[idx] = { ...srv, ecs_probe_url: e.target.value.trim() || null };
+                      next[idx] = { ...srv, ecs_v6: e.target.value.trim() || null };
+                      setUpModal({ open: true, editing: { ...upModal.editing!, servers: next } });
+                    }}
+                  />
+                </Space>
+                <Space wrap>
+                  <Input
+                    size="small"
+                    style={{ width: 320 }}
+                    placeholder="IPv4 出口探针 URL（逗号分隔，支持 http/dns://）"
+                    value={(srv.ecs_probe_urls_v4 ?? (srv.ecs_probe_url ? [srv.ecs_probe_url] : [])).join(', ')}
+                    onChange={(e) => {
+                      const list = e.target.value
+                        .split(',')
+                        .map((x) => x.trim())
+                        .filter(Boolean);
+                      const next = [...upModal.editing!.servers];
+                      next[idx] = { ...srv, ecs_probe_urls_v4: list, ecs_probe_url: null };
+                      setUpModal({ open: true, editing: { ...upModal.editing!, servers: next } });
+                    }}
+                  />
+                  <Input
+                    size="small"
+                    style={{ width: 320 }}
+                    placeholder="IPv6 出口探针 URL（逗号分隔，支持 http/dns://）"
+                    value={(srv.ecs_probe_urls_v6 ?? []).join(', ')}
+                    onChange={(e) => {
+                      const list = e.target.value
+                        .split(',')
+                        .map((x) => x.trim())
+                        .filter(Boolean);
+                      const next = [...upModal.editing!.servers];
+                      next[idx] = { ...srv, ecs_probe_urls_v6: list };
                       setUpModal({ open: true, editing: { ...upModal.editing!, servers: next } });
                     }}
                   />

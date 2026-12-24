@@ -248,6 +248,7 @@ pub fn validate_config_graph(cfg: &RigelConfig) -> Result<ValidationReport> {
                 NodeConfig::Respond {
                     local_dns_id,
                     adblock_id,
+                    view_ip_sets,
                     ..
                 } => {
                     if let Some(lid) = local_dns_id.as_deref().filter(|s| !s.is_empty())
@@ -265,6 +266,14 @@ pub fn validate_config_graph(cfg: &RigelConfig) -> Result<ValidationReport> {
                             "workflow '{}' respond '{}' references missing adblock '{aid}'",
                             wf.id, node.id
                         )));
+                    }
+                    for (view_name, ip_set_id) in view_ip_sets {
+                        if !ip_set_ids.contains(ip_set_id.as_str()) {
+                            return Err(RigelError::Config(format!(
+                                "workflow '{}' respond '{}' view '{view_name}' references missing ip_set '{ip_set_id}'",
+                                wf.id, node.id
+                            )));
+                        }
                     }
                 }
             }
@@ -517,12 +526,12 @@ pub fn build_schema_catalog() -> SchemaCatalog {
                 id: "respond",
                 label: "响应输出",
                 group: "流程控制",
-                description: "输出最终 DNS 响应（透传、本地解析、规则拦截、拒答、黑洞、静态记录或丢弃）。",
+                description: "输出最终 DNS 响应（透传、本地解析、权威区域、规则拦截、拒答、黑洞、静态记录或丢弃）。",
                 default_ports: vec![],
             },
         ],
         condition_fields: vec![
-            ConditionFieldSchema { id: "qname", label: "查询域名", group: "请求特征", value_kind: "string", operators: vec!["in_dataset", "not_in_dataset", "classifier_group", "in_adblock", "suffix", "eq", "contains", "regex", "not_regex"] },
+            ConditionFieldSchema { id: "qname", label: "查询域名", group: "请求特征", value_kind: "string", operators: vec!["in_dataset", "not_in_dataset", "in_auth_zone", "not_in_auth_zone", "classifier_group", "in_adblock", "suffix", "eq", "contains", "regex", "not_regex"] },
             ConditionFieldSchema { id: "qtype", label: "记录类型", group: "请求特征", value_kind: "qtype_list", operators: vec!["in", "not_in"] },
             ConditionFieldSchema { id: "qclass", label: "查询类", group: "请求特征", value_kind: "qclass_list", operators: vec!["in", "not_in"] },
             ConditionFieldSchema { id: "client_ip", label: "客户端 IP", group: "请求特征", value_kind: "cidr_or_dataset", operators: vec!["in_cidr", "not_in_cidr", "in_dataset", "not_in_dataset"] },
@@ -579,6 +588,8 @@ pub fn build_schema_catalog() -> SchemaCatalog {
             ("classifier_group", "国内外分流归属"),
             ("in_adblock", "命中广告规则"),
             ("not_in_adblock", "未命中广告规则"),
+            ("in_auth_zone", "命中权威区域"),
+            ("not_in_auth_zone", "未命中权威区域"),
             ("match_all", "全部属于"),
             ("suffix", "域名后缀匹配"),
             ("contains", "包含关键词"),
@@ -646,6 +657,9 @@ mod tests {
                     config: NodeConfig::Respond {
                         mode: "passthrough".into(),
                         local_dns_id: None,
+                        auth_zone_ids: vec![],
+                        authoritative_only: false,
+                        view_ip_sets: Default::default(),
                         adblock_id: None,
                         rcode: None,
                         ede_code: None,

@@ -32,6 +32,10 @@ pub trait ResourceLookup: Send + Sync {
     fn ip_set_matches_target_asn(&self, id: &str, ip: IpAddr) -> bool;
     /// Check whether a `Query` node (`"workflow_id:node_id"` or `node_id`) is currently degraded.
     fn is_query_node_degraded(&self, key: &str) -> bool;
+    /// Check whether `domain` falls under an enabled authoritative zone (empty `zone_id` = any zone).
+    fn auth_zone_matches(&self, _zone_id: &str, _domain: &str) -> bool {
+        false
+    }
 }
 
 /// Precompiled strongly-typed condition AST evaluated with zero string parsing on the hot path.
@@ -55,6 +59,7 @@ pub enum CompiledLeaf {
     DohHeader { header_lower: String, matcher: StringMatcher, negate: bool },
     QnameString { matcher: StringMatcher, negate: bool },
     QnameDomainSet { id: String, negate: bool },
+    QnameAuthZone { zone_id: String, negate: bool },
     QnameClassifierGroup { id: String, group: String, negate: bool },
     QnameAdBlock { id: String, negate: bool },
     QnameLabels { op: NumOp, rhs: usize },
@@ -435,6 +440,16 @@ fn compile_leaf(leaf: &LeafCondition) -> Result<CompiledLeaf> {
                     negate: op == "not_in_adblock",
                 })
             }
+            "in_auth_zone" | "not_in_auth_zone" => {
+                let zone_id = value_to_strings(&leaf.value)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                Ok(CompiledLeaf::QnameAuthZone {
+                    zone_id,
+                    negate: op == "not_in_auth_zone",
+                })
+            }
             "classifier_group" | "not_classifier_group" => {
                 let id = extra
                     .ok_or_else(|| RigelError::Config("qname classifier_group requires extra classifier domain_set id".into()))?
@@ -764,6 +779,10 @@ fn eval_leaf(leaf: &CompiledLeaf, ctx: &mut QueryContext, res: &dyn ResourceLook
         CompiledLeaf::QnameDomainSet { id, negate } => {
             let d = ctx.qname_normalized();
             (!d.is_empty() && res.domain_set_matches(id, d)) ^ *negate
+        }
+        CompiledLeaf::QnameAuthZone { zone_id, negate } => {
+            let d = ctx.qname_normalized();
+            (!d.is_empty() && res.auth_zone_matches(zone_id, d)) ^ *negate
         }
         CompiledLeaf::QnameClassifierGroup { id, group, negate } => {
             let d = ctx.qname_normalized();
