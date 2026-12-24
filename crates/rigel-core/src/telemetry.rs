@@ -159,6 +159,32 @@ pub struct TopItem {
     pub label: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct TimeSeriesPoint {
+    pub bucket_unix: u64,
+    pub total: u64,
+    pub cache_hits: u64,
+    pub blocked: u64,
+    pub errors: u64,
+    pub avg_latency_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct TimeSeriesSnapshot {
+    pub minutely_60m: Vec<TimeSeriesPoint>,
+    pub hourly_24h: Vec<TimeSeriesPoint>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct BucketAccum {
+    bucket_unix: u64,
+    total: u64,
+    cache_hits: u64,
+    blocked: u64,
+    errors: u64,
+    latency_us_sum: u64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct OverviewStatsSnapshot {
     pub total_queries: u64,
@@ -172,6 +198,7 @@ pub struct OverviewStatsSnapshot {
     pub protocol_counts: HashMap<String, u64>,
     pub top_domains: Vec<TopItem>,
     pub top_clients: Vec<TopItem>,
+    pub timeseries: TimeSeriesSnapshot,
 }
 
 pub struct InflightGuard<'a> {
@@ -241,6 +268,8 @@ pub struct ServerStats {
     domain_pruning: AtomicBool,
     client_pruning: AtomicBool,
     device_resolver: ArcSwapOption<DeviceNameResolver>,
+    minutely_buckets: Mutex<VecDeque<BucketAccum>>,
+    hourly_buckets: Mutex<VecDeque<BucketAccum>>,
 }
 
 impl std::fmt::Debug for ServerStats {
@@ -308,6 +337,40 @@ impl ServerStats {
         }
     }
 
+    /// Restore 24h hourly time-series buckets from SQLite on startup.
+    pub fn restore_timeseries_hourly(&self, points: Vec<TimeSeriesPoint>) {
+        if points.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.hourly_buckets.lock() else {
+            return;
+        };
+        if !guard.is_empty() {
+            return;
+        }
+        for p in points {
+            guard.push_back(BucketAccum {
+                bucket_unix: p.bucket_unix,
+                total: p.total,
+                cache_hits: p.cache_hits,
+                blocked: p.blocked,
+                errors: p.errors,
+                latency_us_sum: ((p.avg_latency_ms * 1000.0) * p.total as f64) as u64,
+            });
+        }
+        while guard.len() > 24 {
+            guard.pop_front();
+        }
+    }
+
+    fn record_time_buckets(&self, latency_us: u64, cache_hit: bool, blocked: bool, error: bool) {
+        let now_secs = Utc::now().timestamp().max(0) as u64;
+        let min_bucket = (now_secs / 60) * 60;
+        let hour_bucket = (now_secs / 3600) * 3600;
+        push_bucket(&self.minutely_buckets, min_bucket, 60, latency_us, cache_hit, blocked, error);
+        push_bucket(&self.hourly_buckets, hour_bucket, 24, latency_us, cache_hit, blocked, error);
+    }
+
     pub fn on_start(&self) {
         self.inflight.fetch_add(1, Ordering::Relaxed);
     }
@@ -321,13 +384,13 @@ impl ServerStats {
     ) {
         self.inflight.fetch_sub(1, Ordering::Relaxed);
         self.total_queries.fetch_add(1, Ordering::Relaxed);
-        self.latency_us_sum.fetch_add(
-            elapsed.as_micros().min(u64::MAX as u128) as u64,
-            Ordering::Relaxed,
-        );
-        if rcode == ResponseCode::ServFail {
+        let lat_us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        self.latency_us_sum.fetch_add(lat_us, Ordering::Relaxed);
+        let is_err = rcode == ResponseCode::ServFail;
+        if is_err {
             self.error_total.fetch_add(1, Ordering::Relaxed);
         }
+        self.record_time_buckets(lat_us, false, false, is_err);
         inc_bounded(&self.rcode_counts, rigel_proto::response_code_mnemonic(rcode), 64, None);
         inc_bounded(
             &self.protocol_counts,
@@ -355,19 +418,19 @@ impl ServerStats {
     ) {
         self.inflight.fetch_sub(1, Ordering::Relaxed);
         self.total_queries.fetch_add(1, Ordering::Relaxed);
-        self.latency_us_sum.fetch_add(
-            elapsed.as_micros().min(u64::MAX as u128) as u64,
-            Ordering::Relaxed,
-        );
+        let lat_us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        self.latency_us_sum.fetch_add(lat_us, Ordering::Relaxed);
         if ctx.cache_hit {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
         }
         if ctx.blocked {
             self.blocked_total.fetch_add(1, Ordering::Relaxed);
         }
-        if failed || rcode == ResponseCode::ServFail {
+        let is_err = failed || rcode == ResponseCode::ServFail;
+        if is_err {
             self.error_total.fetch_add(1, Ordering::Relaxed);
         }
+        self.record_time_buckets(lat_us, ctx.cache_hit, ctx.blocked, is_err);
 
         inc_bounded(&self.rcode_counts, rigel_proto::response_code_mnemonic(rcode), 64, None);
         inc_bounded(
@@ -424,6 +487,17 @@ impl ServerStats {
             protocol_counts: map_to_hash(&self.protocol_counts),
             top_domains: top_n(&self.domain_counts, 15),
             top_clients,
+            timeseries: self.snapshot_timeseries(),
+        }
+    }
+
+    fn snapshot_timeseries(&self) -> TimeSeriesSnapshot {
+        let now_secs = Utc::now().timestamp().max(0) as u64;
+        let cur_min = (now_secs / 60) * 60;
+        let cur_hour = (now_secs / 3600) * 3600;
+        TimeSeriesSnapshot {
+            minutely_60m: fill_series(&self.minutely_buckets, cur_min, 60, 60),
+            hourly_24h: fill_series(&self.hourly_buckets, cur_hour, 3600, 24),
         }
     }
 
@@ -567,4 +641,89 @@ fn top_n(map: &DashMap<String, AtomicU64>, limit: usize) -> Vec<TopItem> {
     items.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
     items.truncate(limit);
     items
+}
+
+fn push_bucket(
+    lock: &Mutex<VecDeque<BucketAccum>>,
+    bucket_unix: u64,
+    max_len: usize,
+    latency_us: u64,
+    cache_hit: bool,
+    blocked: bool,
+    error: bool,
+) {
+    let Ok(mut guard) = lock.lock() else {
+        return;
+    };
+    if let Some(last) = guard.back_mut()
+        && last.bucket_unix == bucket_unix
+    {
+        last.total = last.total.saturating_add(1);
+        if cache_hit {
+            last.cache_hits = last.cache_hits.saturating_add(1);
+        }
+        if blocked {
+            last.blocked = last.blocked.saturating_add(1);
+        }
+        if error {
+            last.errors = last.errors.saturating_add(1);
+        }
+        last.latency_us_sum = last.latency_us_sum.saturating_add(latency_us);
+        return;
+    }
+    guard.push_back(BucketAccum {
+        bucket_unix,
+        total: 1,
+        cache_hits: u64::from(cache_hit),
+        blocked: u64::from(blocked),
+        errors: u64::from(error),
+        latency_us_sum: latency_us,
+    });
+    while guard.len() > max_len {
+        guard.pop_front();
+    }
+}
+
+fn fill_series(
+    lock: &Mutex<VecDeque<BucketAccum>>,
+    cur_bucket: u64,
+    step_secs: u64,
+    count: usize,
+) -> Vec<TimeSeriesPoint> {
+    let mut map: HashMap<u64, BucketAccum> = HashMap::new();
+    if let Ok(guard) = lock.lock() {
+        for b in guard.iter() {
+            map.insert(b.bucket_unix, b.clone());
+        }
+    }
+    let start = cur_bucket.saturating_sub(step_secs.saturating_mul((count - 1) as u64));
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let ts = start + step_secs * (i as u64);
+        if let Some(b) = map.get(&ts) {
+            let avg_ms = if b.total > 0 {
+                (b.latency_us_sum as f64 / b.total as f64) / 1000.0
+            } else {
+                0.0
+            };
+            out.push(TimeSeriesPoint {
+                bucket_unix: ts,
+                total: b.total,
+                cache_hits: b.cache_hits,
+                blocked: b.blocked,
+                errors: b.errors,
+                avg_latency_ms: (avg_ms * 100.0).round() / 100.0,
+            });
+        } else {
+            out.push(TimeSeriesPoint {
+                bucket_unix: ts,
+                total: 0,
+                cache_hits: 0,
+                blocked: 0,
+                errors: 0,
+                avg_latency_ms: 0.0,
+            });
+        }
+    }
+    out
 }

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="rigel-grad" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3f78d0" />
+      <stop offset="100%" stop-color="#6b72e1" />
+    </linearGradient>
+    <linearGradient id="rigel-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#eef4ff" />
+      <stop offset="100%" stop-color="#e5e9fc" />
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#rigel-bg)" stroke="url(#rigel-grad)" stroke-opacity="0.32" stroke-width="2" />
+  <circle cx="32" cy="32" r="19" stroke="url(#rigel-grad)" stroke-width="2.2" stroke-dasharray="14 9" stroke-linecap="round" opacity="0.6" />
+  <path d="M32 11L36.2 27.8L53 32L36.2 36.2L32 53L27.8 36.2L11 32L27.8 27.8L32 11Z" fill="url(#rigel-grad)" />
+  <circle cx="32" cy="32" r="3.4" fill="#ffffff" />
+</svg>

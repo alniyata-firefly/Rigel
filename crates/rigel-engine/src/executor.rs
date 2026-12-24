@@ -141,6 +141,8 @@ pub enum CompiledNodeBody {
     },
     Query {
         upstream_ids: Vec<String>,
+        backup_upstream_ids: Vec<String>,
+        skip_cache_on_failover: bool,
         weighted_ring: Vec<String>,
         rr_cursor: AtomicU64,
         strategy: String,
@@ -201,6 +203,8 @@ fn compile_workflow(wf: &WorkflowConfig) -> Result<CompiledWorkflow> {
             },
             NodeConfig::Query {
                 upstreams,
+                backup_upstreams,
+                skip_cache_on_failover,
                 strategy,
                 aggregate_window_ms,
                 max_merge_ips,
@@ -209,6 +213,10 @@ fn compile_workflow(wf: &WorkflowConfig) -> Result<CompiledWorkflow> {
             } => {
                 let upstream_ids: Vec<String> =
                     upstreams.iter().map(|u| u.upstream_id.clone()).collect();
+                let backup_upstream_ids: Vec<String> = backup_upstreams
+                    .iter()
+                    .map(|u| u.upstream_id.clone())
+                    .collect();
                 let mut weighted_ring = Vec::new();
                 for u in upstreams {
                     for _ in 0..u.weight.clamp(1, 32) {
@@ -220,6 +228,8 @@ fn compile_workflow(wf: &WorkflowConfig) -> Result<CompiledWorkflow> {
                 }
                 CompiledNodeBody::Query {
                     upstream_ids,
+                    backup_upstream_ids,
+                    skip_cache_on_failover: *skip_cache_on_failover,
                     weighted_ring,
                     rr_cursor: AtomicU64::new(0),
                     strategy: strategy.trim().to_ascii_lowercase(),
@@ -712,6 +722,8 @@ fn run_from_node<'a>(
 
                 CompiledNodeBody::Query {
                     upstream_ids,
+                    backup_upstream_ids,
+                    skip_cache_on_failover,
                     weighted_ring,
                     rr_cursor,
                     strategy,
@@ -727,11 +739,39 @@ fn run_from_node<'a>(
                         .as_deref()
                         .and_then(|k| resources.query_healths.get(k));
 
-                    // Stateful degraded short-circuit: 0ms immediate failover with cache isolation!
+                    // Stateful degraded short-circuit: 0ms immediate failover with cache isolation.
                     if let Some(h) = health
                         && h.is_degraded()
                     {
-                        ctx.skip_parent_cache = true;
+                        if *skip_cache_on_failover {
+                            ctx.skip_parent_cache = true;
+                        }
+                        if !backup_upstream_ids.is_empty() {
+                            let b_groups: Vec<Arc<UpstreamGroupResource>> = backup_upstream_ids
+                                .iter()
+                                .filter_map(|id| resources.upstreams.get(id).cloned())
+                                .collect();
+                            let mut b_sub = ctx.fork_for_subquery(ctx.request.clone());
+                            let b_res = if strategy == "race_merge" && b_groups.len() > 1 {
+                                race_merge_groups(&b_groups, &mut b_sub, *aggregate_window, *max_merge_ips).await
+                            } else if let Some(first) = b_groups.first() {
+                                first.query_ctx(&mut b_sub).await
+                            } else {
+                                Err(RigelError::Runtime("backup upstream group missing".into()))
+                            };
+                            match b_res {
+                                Ok(()) => {
+                                    ctx.merge_from_branch(b_sub);
+                                    ctx.record_hop(&wf.id, &node.id, node.node_type, "ok", "backup_failover");
+                                    cur = edges.get("ok").copied();
+                                }
+                                Err(e) => {
+                                    ctx.record_hop(&wf.id, &node.id, node.node_type, "error", e.to_string());
+                                    cur = edges.get("error").copied();
+                                }
+                            }
+                            continue;
+                        }
                         ctx.record_hop(&wf.id, &node.id, node.node_type, "degraded", "active_failover");
                         cur = edges.get("degraded").or_else(|| edges.get("error")).copied();
                         continue;

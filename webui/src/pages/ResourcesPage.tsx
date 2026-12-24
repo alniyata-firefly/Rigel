@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   Button,
   Drawer,
+  Dropdown,
   Input,
   InputNumber,
   Modal,
@@ -17,7 +18,6 @@ import {
   Database,
   Gauge,
   Globe,
-  HardDrive,
   PauseCircle,
   PlayCircle,
   Plus,
@@ -56,22 +56,65 @@ interface Props {
 }
 
 const RR_TYPES = ['A', 'AAAA', 'CNAME', 'TXT', 'PTR', 'MX', 'SRV', 'CAA', 'HTTPS', 'SVCB'];
-const SUB_FORMATS = ['auto', 'text', 'json', 'geosite', 'geoip', 'mmdb', 'srs', 'china_operator_ip'];
+const SUB_FORMAT_OPTIONS = [
+  { value: 'auto', label: '自动识别' },
+  { value: 'text', label: '纯文本列表' },
+  { value: 'json', label: 'JSON 规则' },
+  { value: 'geosite', label: 'v2ray Geosite (.dat)' },
+  { value: 'geoip', label: 'v2ray GeoIP (.dat)' },
+  { value: 'mmdb', label: 'MaxMind (.mmdb)' },
+  { value: 'srs', label: 'Sing-box (.srs)' },
+  { value: 'china_operator_ip', label: '国内运营商 CIDR' },
+];
+
+const SELECTION_LABELS: Record<string, string> = {
+  prefer_positive: '优先有效响应',
+  fastest: '最快响应',
+  balanced: 'EWMA 负载均衡',
+  consensus: '一致性校验',
+};
+
+const PROBE_MODE_LABELS: Record<string, string> = {
+  tcp: 'TCP 探测',
+  icmp: 'ICMP 探测',
+  tcp_then_icmp: 'TCP 优先 + ICMP',
+  hybrid: 'TCP/ICMP 混合探测',
+};
+
+const DUALSTACK_LABELS: Record<string, string> = {
+  dual: '双栈透传',
+  latency_select: '延迟择优双栈',
+  prefer_ipv4: '优先 IPv4',
+  prefer_ipv6: '优先 IPv6',
+  block_aaaa: '屏蔽 IPv6 (AAAA)',
+};
+
+const DEVICE_SOURCE_LABELS: Record<string, string> = {
+  static: '静态映射',
+  hosts: 'Hosts 文件',
+  dhcp: 'DHCP 租约',
+  arp: 'ARP/NDP',
+  mdns: 'mDNS',
+  llmnr: 'LLMNR',
+};
 
 function cloneCfg(cfg: RigelConfig): RigelConfig {
   return structuredClone(cfg);
 }
 
+function rrlSlipLabel(slip: number): string {
+  if (slip === 0) return '超限全部丢弃';
+  if (slip === 1) return '超限全部返回 TC=1';
+  return `每 ${slip} 次返回 1 次 TC=1`;
+}
+
 export default function ResourcesPage({ config, overview, onSaveConfig, onRefresh }: Props) {
   const [tab, setTab] = useState('upstreams');
 
-  // --- Upstreams modal ---
   const [upModal, setUpModal] = useState<{ open: boolean; editing: UpstreamGroupConfig | null }>({
     open: false,
     editing: null,
   });
-
-  // --- Rulesets modals & runtime tests ---
   const [dsModal, setDsModal] = useState<{ open: boolean; editing: DomainSetConfig | null }>({
     open: false,
     editing: null,
@@ -88,18 +131,16 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
   const [testInput, setTestInput] = useState('');
   const [testResult, setTestResult] = useState<string | null>(null);
 
-  // --- Local DNS modal & devices ---
   const [localModal, setLocalModal] = useState<{ open: boolean; editing: LocalDnsConfig | null }>({
     open: false,
     editing: null,
   });
   const [devicesDrawer, setDevicesDrawer] = useState<{
     open: boolean;
-    id: string;
+    title: string;
     items: DeviceProfile[];
-  }>({ open: false, id: '', items: [] });
+  }>({ open: false, title: '', items: [] });
 
-  // --- Cache & Optimizer modals + runtime inspect ---
   const [cacheModal, setCacheModal] = useState<{ open: boolean; editing: CacheConfig | null }>({
     open: false,
     editing: null,
@@ -107,9 +148,11 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
   const [cacheDrawer, setCacheDrawer] = useState<{
     open: boolean;
     id: string;
+    title: string;
     filter: string;
     items: CacheEntryView[];
-  }>({ open: false, id: '', filter: '', items: [] });
+  }>({ open: false, id: '', title: '', filter: '', items: [] });
+
   const [optModal, setOptModal] = useState<{ open: boolean; editing: OptimizerConfig | null }>({
     open: false,
     editing: null,
@@ -117,10 +160,10 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
   const [optDrawer, setOptDrawer] = useState<{
     open: boolean;
     id: string;
+    title: string;
     items: IpProbeView[];
-  }>({ open: false, id: '', items: [] });
+  }>({ open: false, id: '', title: '', items: [] });
 
-  // --- Rate limits modal ---
   const [rlModal, setRlModal] = useState<{ open: boolean; editing: RateLimitConfig | null }>({
     open: false,
     editing: null,
@@ -138,9 +181,6 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
     return onSaveConfig(next, true);
   };
 
-  // ============================================================================
-  // Upstreams Tab
-  // ============================================================================
   const upStatusMap = new Map<string, UpstreamGroupStatus>();
   for (const g of overview?.resources.upstreams ?? []) upStatusMap.set(g.id, g);
 
@@ -148,15 +188,15 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
     setUpModal({
       open: true,
       editing: {
-        id: `up_${Date.now().toString(36).slice(-4)}`,
-        name: '新上游组',
+        id: `up_${Date.now().toString(36)}`,
+        name: '新上游服务器组',
         concurrent: 2,
         selection: 'prefer_positive',
         ecs_refresh_secs: 1800,
         respect_client_ecs_privacy: true,
         servers: [
           {
-            id: 'srv_1',
+            id: `srv_${Date.now().toString(36).slice(-4)}`,
             addr: 'udp://223.5.5.5:53',
             timeout_secs: 3,
             max_inflight: 512,
@@ -168,7 +208,10 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
 
   const saveUpstream = async () => {
     const ed = upModal.editing;
-    if (!ed || !ed.id.trim()) return;
+    if (!ed || !ed.name.trim()) {
+      message.error('请填写上游服务器组名称');
+      return;
+    }
     const ok = await saveResources((r) => {
       const idx = r.upstreams.findIndex((u) => u.id === ed.id);
       if (idx >= 0) r.upstreams[idx] = ed;
@@ -177,52 +220,46 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
     if (ok) setUpModal({ open: false, editing: null });
   };
 
-  // ============================================================================
-  // Cache Entries Inspect & Confirmed Flush
-  // ============================================================================
-  const openCacheEntries = async (id: string, filter = '') => {
+  const openCacheEntries = async (id: string, title: string, filter = '') => {
     try {
       const res = await api.getCacheEntries(id, 150, filter);
-      setCacheDrawer({ open: true, id, filter, items: res.items });
+      setCacheDrawer({ open: true, id, title, filter, items: res.items });
     } catch (err) {
       message.error(err instanceof Error ? err.message : '读取缓存条目失败');
     }
   };
 
-  const confirmFlushCache = (id: string, domain?: string) => {
+  const confirmFlushCache = (id: string, title: string, domain?: string) => {
     Modal.confirm({
-      title: domain ? `清理域名缓存 (${domain})` : `清空缓存 (${id})`,
+      title: domain ? `清除域名缓存（${domain}）` : `清空缓存（${title}）`,
       content: domain
-        ? `确认清理缓存实例 ${id} 中域名 ${domain} 的全部记录？`
-        : `确认清空缓存实例 ${id} 中的全部缓存条目？该操作不可撤销。`,
+        ? `确认清除「${title}」中域名 ${domain} 的缓存记录？`
+        : `确认清空「${title}」中的全部缓存记录？该操作不可撤销。`,
       okText: '确认清空',
       cancelText: '取消',
       okButtonProps: { danger: true },
       onOk: async () => {
         const res = await api.flushCache(id, domain);
-        message.success(`已清理 ${res.removed} 条缓存`);
+        message.success(`已清除 ${res.removed} 条缓存记录`);
         await onRefresh();
         if (cacheDrawer.open && cacheDrawer.id === id) {
-          await openCacheEntries(id, cacheDrawer.filter);
+          await openCacheEntries(id, title, cacheDrawer.filter);
         }
       },
     });
   };
 
-  // ============================================================================
-  // Subscriptions Editor helper
-  // ============================================================================
   const renderSubEditor = (
     subs: SubscriptionSource[],
     onChange: (next: SubscriptionSource[]) => void,
   ) => (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <span style={{ fontSize: 12.5, fontWeight: 550 }}>远程订阅源（支持 .txt / .dat / .mmdb / .srs）</span>
+        <span style={{ fontSize: 12.5, fontWeight: 550 }}>远程订阅源</span>
         <Button
           size="small"
           className="rigel-btn"
-          icon={<Plus size={12} />}
+          icon={<Plus size={12} strokeWidth={1.75} />}
           onClick={() =>
             onChange([
               ...subs,
@@ -266,7 +303,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
             <Input
               size="small"
               style={{ width: 130 }}
-              placeholder="名称"
+              placeholder="订阅名称"
               value={s.name}
               onChange={(e) => {
                 const next = [...subs];
@@ -276,19 +313,19 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
             />
             <Select
               size="small"
-              style={{ width: 130 }}
+              style={{ width: 155 }}
               value={s.format || 'auto'}
               onChange={(v) => {
                 const next = [...subs];
                 next[idx] = { ...s, format: v };
                 onChange(next);
               }}
-              options={SUB_FORMATS.map((f) => ({ value: f, label: f }))}
+              options={SUB_FORMAT_OPTIONS}
             />
             <Input
               size="small"
               style={{ width: 110 }}
-              placeholder="标签 selector"
+              placeholder="分组标签"
               value={s.selector ?? ''}
               onChange={(e) => {
                 const next = [...subs];
@@ -308,7 +345,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
           <div style={{ display: 'flex', gap: 8 }}>
             <Input
               size="small"
-              placeholder="订阅 URL (https://...)"
+              placeholder="订阅地址（https://...）"
               value={s.url}
               onChange={(e) => {
                 const next = [...subs];
@@ -318,8 +355,9 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
             />
             <InputNumber
               size="small"
-              style={{ width: 130 }}
+              style={{ width: 140 }}
               min={300}
+              addonBefore="周期"
               addonAfter="秒"
               value={s.update_interval_secs ?? 86400}
               onChange={(v) => {
@@ -344,7 +382,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
             key: 'upstreams',
             label: (
               <Space size={6}>
-                <Server size={14} />
+                <Server size={14} strokeWidth={1.75} />
                 <span>上游服务器 ({config.resources.upstreams.length})</span>
               </Space>
             ),
@@ -354,7 +392,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   <div className="section-title">上游服务器组</div>
                   <Button
                     className="rigel-btn rigel-btn-primary"
-                    icon={<Plus size={14} />}
+                    icon={<Plus size={14} strokeWidth={1.75} />}
                     onClick={openNewUpstream}
                   >
                     新增上游组
@@ -367,22 +405,19 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   dataSource={config.resources.upstreams}
                   columns={[
                     {
-                      title: '标识 / 名称',
-                      render: (_, r) => (
-                        <div>
-                          <div style={{ fontWeight: 600 }}>{r.name || r.id}</div>
-                          <div className="mono" style={{ fontSize: 11.5, color: 'var(--faint)' }}>
-                            {r.id}
-                          </div>
-                        </div>
-                      ),
+                      title: '名称',
+                      render: (_, r) => <span style={{ fontWeight: 600 }}>{r.name || r.id}</span>,
                     },
                     {
-                      title: '策略 / 并发',
+                      title: '调度策略',
                       render: (_, r) => (
                         <Space size={6}>
-                          <Tag>{r.selection}</Tag>
-                          <span className="numeric">并发 {r.concurrent}</span>
+                          <Tag>{SELECTION_LABELS[r.selection] ?? r.selection}</Tag>
+                          <span style={{ fontSize: 12.5, color: 'var(--muted)' }}>
+                            {r.concurrent <= 1
+                              ? '单上游顺序查询'
+                              : `同时查询 ${r.concurrent} 个上游`}
+                          </span>
                         </Space>
                       ),
                     },
@@ -393,7 +428,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                           {r.servers.map((s) => (
                             <div key={s.id} className="mono" style={{ fontSize: 12 }}>
                               {s.addr}
-                              {s.proxy && <Tag style={{ marginLeft: 6 }}>代理</Tag>}
+                              {s.proxy && <Tag style={{ marginLeft: 6 }}>出站代理</Tag>}
                               {s.bind_interface && <Tag style={{ marginLeft: 4 }}>{s.bind_interface}</Tag>}
                               {s.ecs_probe_url && <Tag color="blue" style={{ marginLeft: 4 }}>动态 ECS</Tag>}
                             </div>
@@ -402,16 +437,17 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                       ),
                     },
                     {
-                      title: '实时延迟',
-                      width: 140,
+                      title: '平均响应延迟',
+                      width: 150,
                       render: (_, r) => {
                         const st = upStatusMap.get(r.id);
                         if (!st) return '—';
                         return (
                           <div className="numeric" style={{ fontSize: 12 }}>
-                            {st.upstreams.map((u) => (
+                            {st.upstreams.map((u, i) => (
                               <div key={u.id}>
-                                {u.id}: {formatLatency(u.ewma_rtt_ms)}
+                                {st.upstreams.length > 1 ? `${i + 1}. ` : ''}
+                                {formatLatency(u.ewma_rtt_ms)}
                               </div>
                             ))}
                           </div>
@@ -420,7 +456,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                     },
                     {
                       title: '操作',
-                      width: 240,
+                      width: 245,
                       render: (_, r) => (
                         <Space size={6}>
                           <Button
@@ -439,14 +475,14 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                               await onRefresh();
                             }}
                           >
-                            探测 ECS
+                            探测出口 IP
                           </Button>
                           <Button
                             size="small"
                             className="rigel-btn rigel-btn-danger"
                             onClick={() =>
                               Modal.confirm({
-                                title: `删除上游组 ${r.id}`,
+                                title: `删除「${r.name || r.id}」`,
                                 content: '若工作流仍在引用该上游组，保存将被静态校验拦截。',
                                 onOk: () =>
                                   saveResources((res) => {
@@ -469,7 +505,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
             key: 'rulesets',
             label: (
               <Space size={6}>
-                <Shield size={14} />
+                <Shield size={14} strokeWidth={1.75} />
                 <span>
                   规则与订阅 (
                   {config.resources.adblocks.length +
@@ -488,13 +524,13 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                     <Button
                       size="small"
                       className="rigel-btn rigel-btn-primary"
-                      icon={<Plus size={13} />}
+                      icon={<Plus size={13} strokeWidth={1.75} />}
                       onClick={() =>
                         setAdModal({
                           open: true,
                           editing: {
-                            id: `ad_${Date.now().toString(36).slice(-4)}`,
-                            name: '广告规则',
+                            id: `ad_${Date.now().toString(36)}`,
+                            name: '新广告过滤规则',
                             rules: [],
                             subscriptions: [],
                             update_interval_secs: 86400,
@@ -513,8 +549,8 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                     dataSource={config.resources.adblocks}
                     columns={[
                       {
-                        title: 'CNAME 伪装',
-                        width: 100,
+                        title: 'CNAME 伪装拦截',
+                        width: 130,
                         render: (_, r) => (
                           <Switch
                             size="small"
@@ -529,18 +565,11 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                         ),
                       },
                       {
-                        title: '名称 / ID',
-                        render: (_, r) => (
-                          <div>
-                            <div style={{ fontWeight: 600 }}>{r.name || r.id}</div>
-                            <div className="mono" style={{ fontSize: 11.5, color: 'var(--faint)' }}>
-                              {r.id}
-                            </div>
-                          </div>
-                        ),
+                        title: '名称',
+                        render: (_, r) => <span style={{ fontWeight: 600 }}>{r.name || r.id}</span>,
                       },
                       {
-                        title: '规则 / 订阅状态',
+                        title: '规则与订阅状态',
                         render: (_, r) => {
                           const st = (overview?.resources.adblocks ?? []).find((x) => x.id === r.id);
                           const paused = Number(st?.paused_remaining_secs ?? 0);
@@ -548,8 +577,8 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                           return (
                             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                               <Space size={6}>
-                                <Tag>内联 {r.rules.length} 条</Tag>
-                                <Tag>总计 {formatCount(Number(st?.total_rules ?? 0))} 条</Tag>
+                                <Tag>自定义规则 {r.rules.length} 条</Tag>
+                                <Tag>规则总数 {formatCount(Number(st?.total_rules ?? 0))} 条</Tag>
                                 {paused > 0 && (
                                   <Tag color="orange">已暂停（剩余 {formatDuration(paused)}）</Tag>
                                 )}
@@ -584,50 +613,63 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                               >
                                 编辑
                               </Button>
-                              <Button
-                                size="small"
-                                className="rigel-btn"
-                                icon={<RefreshCw size={12} />}
-                                loading={syncingKey === `ad:${r.id}`}
-                                onClick={async () => {
-                                  setSyncingKey(`ad:${r.id}`);
-                                  try {
-                                    await api.syncRuleset('adblock', r.id);
-                                    message.success('广告订阅同步完成');
-                                    await onRefresh();
-                                  } finally {
-                                    setSyncingKey(null);
-                                  }
-                                }}
-                              >
-                                同步
-                              </Button>
+                              {r.subscriptions.length > 0 && (
+                                <Button
+                                  size="small"
+                                  className="rigel-btn"
+                                  icon={<RefreshCw size={12} strokeWidth={1.75} />}
+                                  loading={syncingKey === `ad:${r.id}`}
+                                  onClick={async () => {
+                                    setSyncingKey(`ad:${r.id}`);
+                                    try {
+                                      await api.syncRuleset('adblock', r.id);
+                                      message.success('广告订阅同步完成');
+                                      await onRefresh();
+                                    } finally {
+                                      setSyncingKey(null);
+                                    }
+                                  }}
+                                >
+                                  同步
+                                </Button>
+                              )}
                               {paused > 0 ? (
                                 <Button
                                   size="small"
                                   className="rigel-btn rigel-btn-primary"
-                                  icon={<PlayCircle size={12} />}
+                                  icon={<PlayCircle size={12} strokeWidth={1.75} />}
                                   onClick={async () => {
                                     await api.pauseAdblock(r.id, 0);
                                     message.success('已恢复广告拦截');
                                     await onRefresh();
                                   }}
                                 >
-                                  恢复
+                                  恢复拦截
                                 </Button>
                               ) : (
-                                <Button
-                                  size="small"
-                                  className="rigel-btn"
-                                  icon={<PauseCircle size={12} />}
-                                  onClick={async () => {
-                                    await api.pauseAdblock(r.id, 900);
-                                    message.success('已临时暂停广告拦截 15 分钟');
-                                    await onRefresh();
+                                <Dropdown
+                                  menu={{
+                                    items: [
+                                      { key: '300', label: '暂停 5 分钟' },
+                                      { key: '900', label: '暂停 15 分钟' },
+                                      { key: '3600', label: '暂停 60 分钟' },
+                                    ],
+                                    onClick: async ({ key }) => {
+                                      const secs = Number(key);
+                                      await api.pauseAdblock(r.id, secs);
+                                      message.success(`已临时暂停广告拦截 ${secs / 60} 分钟`);
+                                      await onRefresh();
+                                    },
                                   }}
                                 >
-                                  暂停15分
-                                </Button>
+                                  <Button
+                                    size="small"
+                                    className="rigel-btn"
+                                    icon={<PauseCircle size={12} strokeWidth={1.75} />}
+                                  >
+                                    临时暂停
+                                  </Button>
+                                </Dropdown>
                               )}
                               <Button
                                 size="small"
@@ -655,12 +697,12 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                     <Button
                       size="small"
                       className="rigel-btn rigel-btn-primary"
-                      icon={<Plus size={13} />}
+                      icon={<Plus size={13} strokeWidth={1.75} />}
                       onClick={() =>
                         setDsModal({
                           open: true,
                           editing: {
-                            id: `ds_${Date.now().toString(36).slice(-4)}`,
+                            id: `ds_${Date.now().toString(36)}`,
                             name: '新域名规则集',
                             kind: 'static',
                             rules: [],
@@ -682,31 +724,47 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                     dataSource={config.resources.domain_sets}
                     columns={[
                       {
-                        title: '名称 / ID',
-                        render: (_, r) => (
-                          <div>
-                            <div style={{ fontWeight: 600 }}>{r.name || r.id}</div>
-                            <div className="mono" style={{ fontSize: 11.5, color: 'var(--faint)' }}>
-                              {r.id}
-                            </div>
-                          </div>
-                        ),
+                        title: '名称',
+                        render: (_, r) => <span style={{ fontWeight: 600 }}>{r.name || r.id}</span>,
                       },
                       {
                         title: '类型',
-                        width: 110,
+                        width: 130,
                         render: (_, r) => (
-                          <Tag color={r.kind === 'dynamic' ? 'purple' : r.kind === 'classifier' ? 'blue' : 'default'}>
-                            {r.kind === 'dynamic' ? '动态学习' : r.kind === 'classifier' ? '分流器' : '静态集合'}
+                          <Tag
+                            color={
+                              r.kind === 'dynamic'
+                                ? 'purple'
+                                : r.kind === 'classifier'
+                                  ? 'blue'
+                                  : 'default'
+                            }
+                          >
+                            {r.kind === 'dynamic'
+                              ? '动态学习集'
+                              : r.kind === 'classifier'
+                                ? '国内外分流集'
+                                : '静态域名集'}
                           </Tag>
                         ),
                       },
                       {
-                        title: '规则 / 订阅',
+                        title: '规则规模',
                         render: (_, r) => (
                           <Space size={6}>
-                            <span>内联 {r.rules.length} 条</span>
-                            <span>订阅 {r.subscriptions.length} 个</span>
+                            {r.kind === 'dynamic' ? (
+                              <span>
+                                上限 {formatCount(r.max_entries ?? 4096)} 条 · 有效期{' '}
+                                {formatDuration(r.ttl_secs ?? 3600)}
+                              </span>
+                            ) : (
+                              <>
+                                <Tag>自定义规则 {r.rules.length} 条</Tag>
+                                {r.subscriptions.length > 0 && (
+                                  <Tag color="blue">远程订阅 {r.subscriptions.length} 个</Tag>
+                                )}
+                              </>
+                            )}
                           </Space>
                         ),
                       },
@@ -747,10 +805,10 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                                 className="rigel-btn"
                                 onClick={async () => {
                                   const res = await api.clearLearned(r.id);
-                                  message.success(`已清空 ${res.cleared} 条学习记录`);
+                                  message.success(`已清空 ${res.cleared} 条动态学习记录`);
                                 }}
                               >
-                                清空学习
+                                清空记录
                               </Button>
                             )}
                             <Button
@@ -778,13 +836,13 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                     <Button
                       size="small"
                       className="rigel-btn rigel-btn-primary"
-                      icon={<Plus size={13} />}
+                      icon={<Plus size={13} strokeWidth={1.75} />}
                       onClick={() =>
                         setIpModal({
                           open: true,
                           editing: {
-                            id: `ip_${Date.now().toString(36).slice(-4)}`,
-                            name: '新 IP / ASN 集',
+                            id: `ip_${Date.now().toString(36)}`,
+                            name: '新 IP / ASN 规则集',
                             cidrs: [],
                             asns: [],
                             asn_entries: [],
@@ -794,7 +852,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                         })
                       }
                     >
-                      新增 IP 集
+                      新增 IP 规则集
                     </Button>
                   </div>
                   <Table
@@ -804,23 +862,23 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                     dataSource={config.resources.ip_sets}
                     columns={[
                       {
-                        title: '名称 / ID',
-                        render: (_, r) => (
-                          <div>
-                            <div style={{ fontWeight: 600 }}>{r.name || r.id}</div>
-                            <div className="mono" style={{ fontSize: 11.5, color: 'var(--faint)' }}>
-                              {r.id}
-                            </div>
-                          </div>
-                        ),
+                        title: '名称',
+                        render: (_, r) => <span style={{ fontWeight: 600 }}>{r.name || r.id}</span>,
                       },
                       {
-                        title: '网段 / ASN / 订阅',
+                        title: '规则规模',
                         render: (_, r) => (
                           <Space size={6}>
-                            <Tag>CIDR {r.cidrs.length}</Tag>
-                            <Tag>目标 ASN {r.asns.length}</Tag>
-                            <Tag>订阅 {r.subscriptions.length}</Tag>
+                            {r.cidrs.length > 0 && <Tag>网段 {r.cidrs.length} 条</Tag>}
+                            {r.asns.length > 0 && <Tag>ASN {r.asns.length} 个</Tag>}
+                            {r.subscriptions.length > 0 && (
+                              <Tag color="blue">远程订阅 {r.subscriptions.length} 个</Tag>
+                            )}
+                            {r.cidrs.length === 0 &&
+                              r.asns.length === 0 &&
+                              r.subscriptions.length === 0 && (
+                                <span style={{ color: 'var(--faint)' }}>暂无规则</span>
+                              )}
                           </Space>
                         ),
                       },
@@ -884,7 +942,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                 >
                   <Space wrap>
                     <Input
-                      style={{ width: 240 }}
+                      style={{ width: 250 }}
                       value={testInput}
                       onChange={(e) => setTestInput(e.target.value)}
                       placeholder="输入域名或 IP 快速命中测试"
@@ -893,22 +951,24 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                       <Button
                         size="small"
                         className="rigel-btn"
-                        icon={<Search size={12} />}
+                        icon={<Search size={12} strokeWidth={1.75} />}
                         onClick={async () => {
-                          const res = await api.testRuleset('adblock', config.resources.adblocks[0].id, {
-                            domain: testInput,
-                          });
+                          const res = await api.testRuleset(
+                            'adblock',
+                            config.resources.adblocks[0].id,
+                            { domain: testInput },
+                          );
                           setTestResult(JSON.stringify(res));
                         }}
                       >
-                        测广告规则
+                        测试广告规则
                       </Button>
                     )}
                     {config.resources.domain_sets[0] && (
                       <Button
                         size="small"
                         className="rigel-btn"
-                        icon={<Search size={12} />}
+                        icon={<Search size={12} strokeWidth={1.75} />}
                         onClick={async () => {
                           const res = await api.testRuleset(
                             'domain_set',
@@ -918,22 +978,24 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                           setTestResult(JSON.stringify(res));
                         }}
                       >
-                        测域名集
+                        测试域名集
                       </Button>
                     )}
                     {config.resources.ip_sets[0] && (
                       <Button
                         size="small"
                         className="rigel-btn"
-                        icon={<Search size={12} />}
+                        icon={<Search size={12} strokeWidth={1.75} />}
                         onClick={async () => {
-                          const res = await api.testRuleset('ip_set', config.resources.ip_sets[0].id, {
-                            ip: testInput,
-                          });
+                          const res = await api.testRuleset(
+                            'ip_set',
+                            config.resources.ip_sets[0].id,
+                            { ip: testInput },
+                          );
                           setTestResult(JSON.stringify(res));
                         }}
                       >
-                        测 IP / ASN 集
+                        测试 IP / ASN
                       </Button>
                     )}
                   </Space>
@@ -950,7 +1012,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
             key: 'local_dns',
             label: (
               <Space size={6}>
-                <Globe size={14} />
+                <Globe size={14} strokeWidth={1.75} />
                 <span>本地解析 ({config.resources.local_dns.length})</span>
               </Space>
             ),
@@ -960,12 +1022,12 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   <div className="section-title">局域网解析与设备发现</div>
                   <Button
                     className="rigel-btn rigel-btn-primary"
-                    icon={<Plus size={14} />}
+                    icon={<Plus size={14} strokeWidth={1.75} />}
                     onClick={() =>
                       setLocalModal({
                         open: true,
                         editing: {
-                          id: `lan_${Date.now().toString(36).slice(-4)}`,
+                          id: `lan_${Date.now().toString(36)}`,
                           name: '局域网本地解析',
                           domain_suffix: 'lan',
                           records: [],
@@ -992,8 +1054,8 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   dataSource={config.resources.local_dns}
                   columns={[
                     {
-                      title: '隐私盾',
-                      width: 82,
+                      title: 'RFC 6303 防护',
+                      width: 120,
                       render: (_, r) => (
                         <Switch
                           size="small"
@@ -1008,22 +1070,24 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                       ),
                     },
                     {
-                      title: '名称 / 后缀',
+                      title: '名称',
                       render: (_, r) => (
                         <div>
                           <div style={{ fontWeight: 600 }}>{r.name || r.id}</div>
                           <div className="mono" style={{ fontSize: 11.5, color: 'var(--faint)' }}>
-                            *.{r.domain_suffix} · TTL {r.ttl}s
+                            *.{r.domain_suffix} · TTL {formatDuration(r.ttl)}
                           </div>
                         </div>
                       ),
                     },
                     {
-                      title: '静态记录 & 设备发现源',
+                      title: '本地记录与设备发现',
                       render: (_, r) => (
                         <Space wrap size={5}>
-                          <Tag>记录 {r.records.length} 条</Tag>
-                          {r.hosts_files.length > 0 && <Tag>Hosts {r.hosts_files.length}</Tag>}
+                          <Tag>自定义记录 {r.records.length} 条</Tag>
+                          {r.hosts_files.length > 0 && (
+                            <Tag>Hosts 文件 {r.hosts_files.length} 个</Tag>
+                          )}
                           {r.dhcp_leases_files.length > 0 && <Tag color="blue">DHCP 租约</Tag>}
                           {r.enable_arp_ndp && <Tag color="cyan">ARP/NDP</Tag>}
                           {r.enable_mdns && <Tag color="green">mDNS</Tag>}
@@ -1048,7 +1112,11 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                             className="rigel-btn"
                             onClick={async () => {
                               const res = await api.getLocalDevices(r.id);
-                              setDevicesDrawer({ open: true, id: r.id, items: res.items });
+                              setDevicesDrawer({
+                                open: true,
+                                title: r.name || '本地解析',
+                                items: res.items,
+                              });
                             }}
                           >
                             已发现设备
@@ -1076,7 +1144,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
             key: 'cache_opt',
             label: (
               <Space size={6}>
-                <Database size={14} />
+                <Database size={14} strokeWidth={1.75} />
                 <span>
                   缓存与优选 ({config.resources.caches.length + config.resources.optimizers.length})
                 </span>
@@ -1086,16 +1154,16 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
               <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
                 <div>
                   <div className="section-header">
-                    <div className="section-title">响应缓存实例</div>
+                    <div className="section-title">DNS 缓存实例</div>
                     <Button
                       size="small"
                       className="rigel-btn rigel-btn-primary"
-                      icon={<Plus size={13} />}
+                      icon={<Plus size={13} strokeWidth={1.75} />}
                       onClick={() =>
                         setCacheModal({
                           open: true,
                           editing: {
-                            id: `cache_${Date.now().toString(36).slice(-4)}`,
+                            id: `cache_${Date.now().toString(36)}`,
                             name: '新缓存实例',
                             max_memory_mb: 64,
                             max_entries: 65536,
@@ -1119,8 +1187,8 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                     dataSource={config.resources.caches}
                     columns={[
                       {
-                        title: '主动预热',
-                        width: 90,
+                        title: '热点预刷新',
+                        width: 100,
                         render: (_, r) => (
                           <Switch
                             size="small"
@@ -1135,28 +1203,22 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                         ),
                       },
                       {
-                        title: '名称 / ID',
-                        render: (_, r) => (
-                          <div>
-                            <div style={{ fontWeight: 600 }}>{r.name || r.id}</div>
-                            <div className="mono" style={{ fontSize: 11.5, color: 'var(--faint)' }}>
-                              {r.id}
-                            </div>
-                          </div>
-                        ),
+                        title: '名称',
+                        render: (_, r) => <span style={{ fontWeight: 600 }}>{r.name || r.id}</span>,
                       },
                       {
-                        title: '容量 / TTL 范围',
+                        title: '容量上限与 TTL 范围',
                         render: (_, r) => (
                           <span className="numeric">
-                            {r.max_memory_mb} MiB · {formatCount(r.max_entries)} 条 · TTL {r.min_ttl_secs}s~
-                            {r.max_ttl_secs}s
+                            {formatBytes(r.max_memory_mb * 1024 * 1024)} ·{' '}
+                            {formatCount(r.max_entries)} 条 · TTL {formatDuration(r.min_ttl_secs)} ~{' '}
+                            {formatDuration(r.max_ttl_secs)}
                           </span>
                         ),
                       },
                       {
-                        title: '实时占用',
-                        width: 150,
+                        title: '当前占用',
+                        width: 170,
                         render: (_, r) => {
                           const st = (overview?.resources.caches ?? []).find((x) => x.id === r.id);
                           return (
@@ -1182,14 +1244,14 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                             <Button
                               size="small"
                               className="rigel-btn"
-                              onClick={() => openCacheEntries(r.id)}
+                              onClick={() => openCacheEntries(r.id, r.name || 'DNS 缓存')}
                             >
                               浏览条目
                             </Button>
                             <Button
                               size="small"
                               className="rigel-btn rigel-btn-danger"
-                              onClick={() => confirmFlushCache(r.id)}
+                              onClick={() => confirmFlushCache(r.id, r.name || 'DNS 缓存')}
                             >
                               清空
                             </Button>
@@ -1206,13 +1268,13 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                     <Button
                       size="small"
                       className="rigel-btn rigel-btn-primary"
-                      icon={<Plus size={13} />}
+                      icon={<Plus size={13} strokeWidth={1.75} />}
                       onClick={() =>
                         setOptModal({
                           open: true,
                           editing: {
-                            id: `opt_${Date.now().toString(36).slice(-4)}`,
-                            name: '新优选优化器',
+                            id: `opt_${Date.now().toString(36)}`,
+                            name: '新 IP 优选器',
                             enable_ip_selection: true,
                             selection_mode: 'best_within_budget',
                             probe_mode: 'tcp',
@@ -1228,7 +1290,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                         })
                       }
                     >
-                      新增优选器
+                      新增 IP 优选器
                     </Button>
                   </div>
                   <Table
@@ -1238,8 +1300,8 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                     dataSource={config.resources.optimizers}
                     columns={[
                       {
-                        title: 'IP 优选',
-                        width: 84,
+                        title: 'IP 测速',
+                        width: 88,
                         render: (_, r) => (
                           <Switch
                             size="small"
@@ -1254,23 +1316,20 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                         ),
                       },
                       {
-                        title: '名称 / ID',
-                        render: (_, r) => (
-                          <div>
-                            <div style={{ fontWeight: 600 }}>{r.name || r.id}</div>
-                            <div className="mono" style={{ fontSize: 11.5, color: 'var(--faint)' }}>
-                              {r.id}
-                            </div>
-                          </div>
-                        ),
+                        title: '名称',
+                        render: (_, r) => <span style={{ fontWeight: 600 }}>{r.name || r.id}</span>,
                       },
                       {
-                        title: '探测模式 / 双栈策略',
+                        title: '探测模式与双栈策略',
                         render: (_, r) => (
                           <Space size={6}>
-                            <Tag>{r.probe_mode}</Tag>
-                            <Tag color="blue">{r.dualstack_mode}</Tag>
-                            <span className="numeric">预算 {r.budget_ms} ms</span>
+                            <Tag>{PROBE_MODE_LABELS[r.probe_mode] ?? r.probe_mode}</Tag>
+                            <Tag color="blue">
+                              {DUALSTACK_LABELS[r.dualstack_mode] ?? r.dualstack_mode}
+                            </Tag>
+                            <span className="numeric" style={{ fontSize: 12.5, color: 'var(--muted)' }}>
+                              测速超时上限 {formatLatency(r.budget_ms)}
+                            </span>
                           </Space>
                         ),
                       },
@@ -1291,7 +1350,12 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                               className="rigel-btn"
                               onClick={async () => {
                                 const res = await api.getOptimizerProbes(r.id);
-                                setOptDrawer({ open: true, id: r.id, items: res.items });
+                                setOptDrawer({
+                                  open: true,
+                                  id: r.id,
+                                  title: r.name || 'IP 优选器',
+                                  items: res.items,
+                                });
                               }}
                             >
                               测速缓存
@@ -1320,23 +1384,23 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
             key: 'rate_limits',
             label: (
               <Space size={6}>
-                <Gauge size={14} />
-                <span>限速与防护 ({config.resources.rate_limits.length})</span>
+                <Gauge size={14} strokeWidth={1.75} />
+                <span>速率限制 ({config.resources.rate_limits.length})</span>
               </Space>
             ),
             children: (
               <>
                 <div className="section-header">
-                  <div className="section-title">入口限速与 UDP RRL 放大防护</div>
+                  <div className="section-title">速率限制与 UDP 放大防护 (RRL)</div>
                   <Button
                     className="rigel-btn rigel-btn-primary"
-                    icon={<Plus size={14} />}
+                    icon={<Plus size={14} strokeWidth={1.75} />}
                     onClick={() =>
                       setRlModal({
                         open: true,
                         editing: {
-                          id: `rl_${Date.now().toString(36).slice(-4)}`,
-                          name: '新限速防护',
+                          id: `rl_${Date.now().toString(36)}`,
+                          name: '新速率限制策略',
                           mode: 'udp_rrl',
                           qps: 100,
                           burst: 200,
@@ -1354,7 +1418,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                       })
                     }
                   >
-                    新增限速策略
+                    新增速率限制策略
                   </Button>
                 </div>
                 <Table
@@ -1364,42 +1428,42 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   dataSource={config.resources.rate_limits}
                   columns={[
                     {
-                      title: '名称 / ID',
-                      render: (_, r) => (
-                        <div>
-                          <div style={{ fontWeight: 600 }}>{r.name || r.id}</div>
-                          <div className="mono" style={{ fontSize: 11.5, color: 'var(--faint)' }}>
-                            {r.id}
-                          </div>
-                        </div>
-                      ),
+                      title: '名称',
+                      render: (_, r) => <span style={{ fontWeight: 600 }}>{r.name || r.id}</span>,
                     },
                     {
                       title: '防护模式',
-                      width: 120,
+                      width: 140,
                       render: (_, r) => (
                         <Tag color={r.mode === 'udp_rrl' ? 'blue' : 'purple'}>
-                          {r.mode === 'udp_rrl' ? 'UDP RRL' : '入口 QPS'}
+                          {r.mode === 'udp_rrl' ? 'UDP 响应限速 (RRL)' : '客户端 QPS 限速'}
                         </Tag>
                       ),
                     },
                     {
-                      title: '掩码聚合 / 阈值',
+                      title: '聚合掩码与限速阈值',
                       render: (_, r) =>
                         r.mode === 'udp_rrl' ? (
-                          <span className="numeric">
-                            IPv4 /{r.v4_prefix} · IPv6 /{r.v6_prefix} · {r.responses_per_second} RPS ·
-                            滑窗 {r.window_secs}s · Slip 1/{r.slip}
-                          </span>
+                          <div className="numeric" style={{ fontSize: 12.5 }}>
+                            <div>
+                              IPv4 /{r.v4_prefix} · IPv6 /{r.v6_prefix} · 上限{' '}
+                              {formatCount(r.responses_per_second)} 次/秒（统计窗口{' '}
+                              {formatDuration(r.window_secs)}）
+                            </div>
+                            <div style={{ color: 'var(--faint)', fontSize: 12 }}>
+                              {rrlSlipLabel(r.slip)}
+                            </div>
+                          </div>
                         ) : (
-                          <span className="numeric">
-                            IPv4 /{r.v4_prefix} · IPv6 /{r.v6_prefix} · {r.qps} QPS · 突发 {r.burst}
+                          <span className="numeric" style={{ fontSize: 12.5 }}>
+                            IPv4 /{r.v4_prefix} · IPv6 /{r.v6_prefix} · 上限 {formatCount(r.qps)}{' '}
+                            次/秒（突发令牌 {formatCount(r.burst)}）
                           </span>
                         ),
                     },
                     {
                       title: '丢弃 / TC=1 计数',
-                      width: 150,
+                      width: 145,
                       render: (_, r) => {
                         const st = (overview?.resources.rate_limits ?? []).find((x) => x.id === r.id);
                         return (
@@ -1412,7 +1476,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                     },
                     {
                       title: '操作',
-                      width: 160,
+                      width: 155,
                       render: (_, r) => (
                         <Space size={6}>
                           <Button
@@ -1457,15 +1521,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <Space wrap>
               <Input
-                style={{ width: 170 }}
-                addonBefore="ID"
-                value={upModal.editing.id}
-                onChange={(e) =>
-                  setUpModal({ open: true, editing: { ...upModal.editing!, id: e.target.value } })
-                }
-              />
-              <Input
-                style={{ width: 200 }}
+                style={{ width: 220 }}
                 addonBefore="名称"
                 value={upModal.editing.name}
                 onChange={(e) =>
@@ -1473,22 +1529,21 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                 }
               />
               <Select
-                style={{ width: 160 }}
+                style={{ width: 170 }}
                 value={upModal.editing.selection}
                 onChange={(v) =>
                   setUpModal({ open: true, editing: { ...upModal.editing!, selection: v } })
                 }
-                options={[
-                  { value: 'prefer_positive', label: '优先有效应答' },
-                  { value: 'fastest', label: '最快响应优先' },
-                  { value: 'balanced', label: 'EWMA 均衡' },
-                  { value: 'consensus', label: '一致校验' },
-                ]}
+                options={Object.entries(SELECTION_LABELS).map(([value, label]) => ({
+                  value,
+                  label,
+                }))}
               />
               <InputNumber
                 min={1}
                 max={16}
-                addonBefore="并发"
+                addonBefore="并发上游数"
+                addonAfter="个"
                 value={upModal.editing.concurrent}
                 onChange={(v) =>
                   setUpModal({
@@ -1504,7 +1559,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
               <Button
                 size="small"
                 className="rigel-btn"
-                icon={<Plus size={12} />}
+                icon={<Plus size={12} strokeWidth={1.75} />}
                 onClick={() =>
                   setUpModal({
                     open: true,
@@ -1513,7 +1568,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                       servers: [
                         ...upModal.editing!.servers,
                         {
-                          id: `srv_${upModal.editing!.servers.length + 1}`,
+                          id: `srv_${Date.now().toString(36).slice(-4)}`,
                           addr: 'https://1.1.1.1/dns-query',
                           timeout_secs: 4,
                           max_inflight: 512,
@@ -1541,22 +1596,12 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   gap: 6,
                 }}
               >
-                <Space wrap>
+                <Space wrap style={{ width: '100%' }}>
                   <Input
                     size="small"
-                    style={{ width: 120 }}
-                    placeholder="节点 ID"
-                    value={srv.id}
-                    onChange={(e) => {
-                      const next = [...upModal.editing!.servers];
-                      next[idx] = { ...srv, id: e.target.value };
-                      setUpModal({ open: true, editing: { ...upModal.editing!, servers: next } });
-                    }}
-                  />
-                  <Input
-                    size="small"
-                    style={{ width: 290 }}
-                    placeholder="udp:// tcp:// tls:// https:// h3:// quic://"
+                    style={{ width: 340 }}
+                    addonBefore="地址"
+                    placeholder="如 udp://223.5.5.5:53 或 https://1.1.1.1/dns-query"
                     value={srv.addr}
                     onChange={(e) => {
                       const next = [...upModal.editing!.servers];
@@ -1568,6 +1613,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                     size="small"
                     min={1}
                     max={30}
+                    addonBefore="超时"
                     addonAfter="秒"
                     value={srv.timeout_secs}
                     onChange={(v) => {
@@ -1580,7 +1626,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                     size="small"
                     type="text"
                     danger
-                    icon={<Trash2 size={13} />}
+                    icon={<Trash2 size={13} strokeWidth={1.75} />}
                     onClick={() =>
                       setUpModal({
                         open: true,
@@ -1595,8 +1641,8 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                 <Space wrap>
                   <Input
                     size="small"
-                    style={{ width: 210 }}
-                    placeholder="代理 socks5:// 或 http://"
+                    style={{ width: 215 }}
+                    placeholder="出站代理（socks5:// 或 http://）"
                     value={srv.proxy ?? ''}
                     onChange={(e) => {
                       const next = [...upModal.editing!.servers];
@@ -1606,8 +1652,8 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   />
                   <Input
                     size="small"
-                    style={{ width: 120 }}
-                    placeholder="绑定网卡名"
+                    style={{ width: 130 }}
+                    placeholder="出站绑定网卡"
                     value={srv.bind_interface ?? ''}
                     onChange={(e) => {
                       const next = [...upModal.editing!.servers];
@@ -1618,7 +1664,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   <Input
                     size="small"
                     style={{ width: 140 }}
-                    placeholder="源出口 IP"
+                    placeholder="出站源 IP"
                     value={srv.bind_ip ?? ''}
                     onChange={(e) => {
                       const next = [...upModal.editing!.servers];
@@ -1626,17 +1672,27 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                       setUpModal({ open: true, editing: { ...upModal.editing!, servers: next } });
                     }}
                   />
+                </Space>
+                <Space wrap>
                   <Input
                     size="small"
-                    style={{ width: 180 }}
-                    placeholder="静态 ECS 或探测 URL"
-                    value={srv.ecs ?? srv.ecs_probe_url ?? ''}
+                    style={{ width: 200 }}
+                    placeholder="静态 ECS 子网（如 1.2.3.0/24）"
+                    value={srv.ecs ?? ''}
                     onChange={(e) => {
-                      const v = e.target.value.trim();
                       const next = [...upModal.editing!.servers];
-                      next[idx] = v.startsWith('http')
-                        ? { ...srv, ecs: null, ecs_probe_url: v }
-                        : { ...srv, ecs: v || null, ecs_probe_url: null };
+                      next[idx] = { ...srv, ecs: e.target.value.trim() || null };
+                      setUpModal({ open: true, editing: { ...upModal.editing!, servers: next } });
+                    }}
+                  />
+                  <Input
+                    size="small"
+                    style={{ width: 295 }}
+                    placeholder="出口 IP 探测 URL（自动生成动态 ECS）"
+                    value={srv.ecs_probe_url ?? ''}
+                    onChange={(e) => {
+                      const next = [...upModal.editing!.servers];
+                      next[idx] = { ...srv, ecs_probe_url: e.target.value.trim() || null };
                       setUpModal({ open: true, editing: { ...upModal.editing!, servers: next } });
                     }}
                   />
@@ -1655,7 +1711,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
         onCancel={() => setAdModal({ open: false, editing: null })}
         onOk={async () => {
           const ed = adModal.editing;
-          if (!ed || !ed.id.trim()) return;
+          if (!ed || !ed.name.trim()) return;
           const ok = await saveResources((r) => {
             const idx = r.adblocks.findIndex((x) => x.id === ed.id);
             if (idx >= 0) r.adblocks[idx] = ed;
@@ -1667,25 +1723,16 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
       >
         {adModal.editing && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <Space>
-              <Input
-                addonBefore="ID"
-                value={adModal.editing.id}
-                onChange={(e) =>
-                  setAdModal({ open: true, editing: { ...adModal.editing!, id: e.target.value } })
-                }
-              />
-              <Input
-                addonBefore="名称"
-                value={adModal.editing.name}
-                onChange={(e) =>
-                  setAdModal({ open: true, editing: { ...adModal.editing!, name: e.target.value } })
-                }
-              />
-            </Space>
+            <Input
+              addonBefore="名称"
+              value={adModal.editing.name}
+              onChange={(e) =>
+                setAdModal({ open: true, editing: { ...adModal.editing!, name: e.target.value } })
+              }
+            />
             <div>
               <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>
-                内联 AdGuard 规则（每行一条，支持 ||domain^、@@放行、$dnsrewrite=）
+                自定义 AdGuard 规则（每行一条，支持 ||domain^、@@放行、$dnsrewrite=）
               </div>
               <Input.TextArea
                 rows={5}
@@ -1719,7 +1766,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
         onCancel={() => setDsModal({ open: false, editing: null })}
         onOk={async () => {
           const ed = dsModal.editing;
-          if (!ed || !ed.id.trim()) return;
+          if (!ed || !ed.name.trim()) return;
           const ok = await saveResources((r) => {
             const idx = r.domain_sets.findIndex((x) => x.id === ed.id);
             if (idx >= 0) r.domain_sets[idx] = ed;
@@ -1733,13 +1780,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <Space wrap>
               <Input
-                addonBefore="ID"
-                value={dsModal.editing.id}
-                onChange={(e) =>
-                  setDsModal({ open: true, editing: { ...dsModal.editing!, id: e.target.value } })
-                }
-              />
-              <Input
+                style={{ width: 240 }}
                 addonBefore="名称"
                 value={dsModal.editing.name}
                 onChange={(e) =>
@@ -1747,14 +1788,14 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                 }
               />
               <Select
-                style={{ width: 130 }}
+                style={{ width: 150 }}
                 value={dsModal.editing.kind}
                 onChange={(v) =>
                   setDsModal({ open: true, editing: { ...dsModal.editing!, kind: v } })
                 }
                 options={[
-                  { value: 'static', label: '静态集合' },
-                  { value: 'classifier', label: '国内外分流器' },
+                  { value: 'static', label: '静态域名集' },
+                  { value: 'classifier', label: '国内外分流集' },
                   { value: 'dynamic', label: '动态学习集' },
                 ]}
               />
@@ -1789,7 +1830,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
             {dsModal.editing.kind === 'dynamic' && (
               <Space>
                 <InputNumber
-                  addonBefore="TTL"
+                  addonBefore="有效期"
                   addonAfter="秒"
                   min={60}
                   value={dsModal.editing.ttl_secs ?? 3600}
@@ -1798,7 +1839,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   }
                 />
                 <InputNumber
-                  addonBefore="上限条数"
+                  addonBefore="最大条目数"
                   min={128}
                   value={dsModal.editing.max_entries ?? 4096}
                   onChange={(v) =>
@@ -1822,7 +1863,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
         onCancel={() => setIpModal({ open: false, editing: null })}
         onOk={async () => {
           const ed = ipModal.editing;
-          if (!ed || !ed.id.trim()) return;
+          if (!ed || !ed.name.trim()) return;
           const ok = await saveResources((r) => {
             const idx = r.ip_sets.findIndex((x) => x.id === ed.id);
             if (idx >= 0) r.ip_sets[idx] = ed;
@@ -1834,22 +1875,13 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
       >
         {ipModal.editing && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <Space>
-              <Input
-                addonBefore="ID"
-                value={ipModal.editing.id}
-                onChange={(e) =>
-                  setIpModal({ open: true, editing: { ...ipModal.editing!, id: e.target.value } })
-                }
-              />
-              <Input
-                addonBefore="名称"
-                value={ipModal.editing.name}
-                onChange={(e) =>
-                  setIpModal({ open: true, editing: { ...ipModal.editing!, name: e.target.value } })
-                }
-              />
-            </Space>
+            <Input
+              addonBefore="名称"
+              value={ipModal.editing.name}
+              onChange={(e) =>
+                setIpModal({ open: true, editing: { ...ipModal.editing!, name: e.target.value } })
+              }
+            />
             <Input.TextArea
               rows={4}
               placeholder="CIDR 网段（每行一条，支持 IPv4 与 IPv6）"
@@ -1869,7 +1901,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
             />
             <Input
               addonBefore="目标 ASN"
-              placeholder="如 4134, 4837, 9808"
+              placeholder="多个 ASN 逗号分隔，如 4134, 4837, 9808"
               value={ipModal.editing.asns.join(', ')}
               onChange={(e) =>
                 setIpModal({
@@ -1899,7 +1931,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
         onCancel={() => setLocalModal({ open: false, editing: null })}
         onOk={async () => {
           const ed = localModal.editing;
-          if (!ed || !ed.id.trim()) return;
+          if (!ed || !ed.name.trim()) return;
           const ok = await saveResources((r) => {
             const idx = r.local_dns.findIndex((x) => x.id === ed.id);
             if (idx >= 0) r.local_dns[idx] = ed;
@@ -1913,19 +1945,8 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <Space wrap>
               <Input
-                addonBefore="ID"
-                style={{ width: 170 }}
-                value={localModal.editing.id}
-                onChange={(e) =>
-                  setLocalModal({
-                    open: true,
-                    editing: { ...localModal.editing!, id: e.target.value },
-                  })
-                }
-              />
-              <Input
                 addonBefore="名称"
-                style={{ width: 180 }}
+                style={{ width: 220 }}
                 value={localModal.editing.name}
                 onChange={(e) =>
                   setLocalModal({
@@ -1935,8 +1956,8 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                 }
               />
               <Input
-                addonBefore="后缀"
-                style={{ width: 120 }}
+                addonBefore="本地域名后缀"
+                style={{ width: 170 }}
                 value={localModal.editing.domain_suffix}
                 onChange={(e) =>
                   setLocalModal({
@@ -1946,7 +1967,8 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                 }
               />
               <InputNumber
-                addonBefore="TTL"
+                addonBefore="默认 TTL"
+                addonAfter="秒"
                 min={1}
                 value={localModal.editing.ttl}
                 onChange={(v) =>
@@ -1970,7 +1992,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                     })
                   }
                 />
-                <span>ARP/NDP 发现</span>
+                <span>ARP/NDP 设备发现</span>
               </Space>
               <Space>
                 <Switch
@@ -1983,7 +2005,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                     })
                   }
                 />
-                <span>被动 mDNS</span>
+                <span>mDNS 被动发现</span>
               </Space>
               <Space>
                 <Switch
@@ -1996,7 +2018,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                     })
                   }
                 />
-                <span>被动 LLMNR</span>
+                <span>LLMNR 被动发现</span>
               </Space>
               <Space>
                 <Switch
@@ -2009,13 +2031,13 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                     })
                   }
                 />
-                <span>拦截无点短名泄露</span>
+                <span>拦截无后缀主机名</span>
               </Space>
             </Space>
 
             <Select
               mode="tags"
-              placeholder="DHCP 租约文件路径（如 /tmp/dhcp.leases）"
+              placeholder="DHCP 租约文件路径（如 /var/lib/misc/dnsmasq.leases）"
               value={localModal.editing.dhcp_leases_files}
               onChange={(vals) =>
                 setLocalModal({
@@ -2030,7 +2052,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
               <Button
                 size="small"
                 className="rigel-btn"
-                icon={<Plus size={12} />}
+                icon={<Plus size={12} strokeWidth={1.75} />}
                 onClick={() =>
                   setLocalModal({
                     open: true,
@@ -2114,14 +2136,14 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
         )}
       </Modal>
 
-      {/* Cache Config Modal (strictly never exposes dump_file!) */}
+      {/* Cache Config Modal (never exposes dump_file) */}
       <Modal
-        title="配置响应缓存"
+        title="配置 DNS 缓存"
         open={cacheModal.open}
         onCancel={() => setCacheModal({ open: false, editing: null })}
         onOk={async () => {
           const ed = cacheModal.editing;
-          if (!ed || !ed.id.trim()) return;
+          if (!ed || !ed.name.trim()) return;
           const ok = await saveResources((r) => {
             const idx = r.caches.findIndex((x) => x.id === ed.id);
             if (idx >= 0) r.caches[idx] = { ...r.caches[idx], ...ed };
@@ -2133,25 +2155,16 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
       >
         {cacheModal.editing && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <Space>
-              <Input
-                addonBefore="ID"
-                value={cacheModal.editing.id}
-                onChange={(e) =>
-                  setCacheModal({ open: true, editing: { ...cacheModal.editing!, id: e.target.value } })
-                }
-              />
-              <Input
-                addonBefore="名称"
-                value={cacheModal.editing.name}
-                onChange={(e) =>
-                  setCacheModal({
-                    open: true,
-                    editing: { ...cacheModal.editing!, name: e.target.value },
-                  })
-                }
-              />
-            </Space>
+            <Input
+              addonBefore="名称"
+              value={cacheModal.editing.name}
+              onChange={(e) =>
+                setCacheModal({
+                  open: true,
+                  editing: { ...cacheModal.editing!, name: e.target.value },
+                })
+              }
+            />
             <Space wrap>
               <InputNumber
                 addonBefore="内存上限"
@@ -2201,7 +2214,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                 }
               />
               <InputNumber
-                addonBefore="负缓存 TTL"
+                addonBefore="否定缓存 TTL"
                 addonAfter="秒"
                 min={0}
                 value={cacheModal.editing.nodata_fallback_ttl_secs}
@@ -2213,7 +2226,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                 }
               />
               <InputNumber
-                addonBefore="失败缓存 TTL"
+                addonBefore="故障缓存 TTL"
                 addonAfter="秒"
                 min={0}
                 value={cacheModal.editing.failure_ttl_secs}
@@ -2225,7 +2238,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                 }
               />
             </Space>
-            <Space>
+            <Space wrap>
               <Switch
                 checked={cacheModal.editing.prefetch_enabled}
                 onChange={(v) =>
@@ -2235,10 +2248,10 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   })
                 }
               />
-              <span>热点条目到期前主动刷新（不返回过期数据）</span>
+              <span>热点记录预刷新 (Prefetch)</span>
               <InputNumber
                 min={1}
-                addonBefore="最少命中"
+                addonBefore="预刷新触发命中数"
                 value={cacheModal.editing.prefetch_min_hits}
                 onChange={(v) =>
                   setCacheModal({
@@ -2254,12 +2267,12 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
 
       {/* Optimizer Config Modal */}
       <Modal
-        title="配置优选优化器"
+        title="配置 IP 优选器"
         open={optModal.open}
         onCancel={() => setOptModal({ open: false, editing: null })}
         onOk={async () => {
           const ed = optModal.editing;
-          if (!ed || !ed.id.trim()) return;
+          if (!ed || !ed.name.trim()) return;
           const ok = await saveResources((r) => {
             const idx = r.optimizers.findIndex((x) => x.id === ed.id);
             if (idx >= 0) r.optimizers[idx] = ed;
@@ -2271,55 +2284,41 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
       >
         {optModal.editing && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <Space>
-              <Input
-                addonBefore="ID"
-                value={optModal.editing.id}
-                onChange={(e) =>
-                  setOptModal({ open: true, editing: { ...optModal.editing!, id: e.target.value } })
-                }
-              />
-              <Input
-                addonBefore="名称"
-                value={optModal.editing.name}
-                onChange={(e) =>
-                  setOptModal({
-                    open: true,
-                    editing: { ...optModal.editing!, name: e.target.value },
-                  })
-                }
-              />
-            </Space>
+            <Input
+              addonBefore="名称"
+              value={optModal.editing.name}
+              onChange={(e) =>
+                setOptModal({
+                  open: true,
+                  editing: { ...optModal.editing!, name: e.target.value },
+                })
+              }
+            />
             <Space wrap>
               <Select
-                style={{ width: 170 }}
+                style={{ width: 185 }}
                 value={optModal.editing.probe_mode}
                 onChange={(v) =>
                   setOptModal({ open: true, editing: { ...optModal.editing!, probe_mode: v } })
                 }
-                options={[
-                  { value: 'tcp', label: 'TCP 测速' },
-                  { value: 'icmp', label: 'ICMP Echo 测速' },
-                  { value: 'tcp_then_icmp', label: 'TCP 优先 + ICMP' },
-                  { value: 'hybrid', label: 'TCP/ICMP 混合并发' },
-                ]}
+                options={Object.entries(PROBE_MODE_LABELS).map(([value, label]) => ({
+                  value,
+                  label,
+                }))}
               />
               <Select
-                style={{ width: 170 }}
+                style={{ width: 175 }}
                 value={optModal.editing.dualstack_mode}
                 onChange={(v) =>
                   setOptModal({ open: true, editing: { ...optModal.editing!, dualstack_mode: v } })
                 }
-                options={[
-                  { value: 'dual', label: '双栈透传' },
-                  { value: 'latency_select', label: '按延迟择优双栈' },
-                  { value: 'prefer_ipv4', label: '优先 IPv4' },
-                  { value: 'prefer_ipv6', label: '优先 IPv6' },
-                  { value: 'block_aaaa', label: '屏蔽 IPv6 (AAAA)' },
-                ]}
+                options={Object.entries(DUALSTACK_LABELS).map(([value, label]) => ({
+                  value,
+                  label,
+                }))}
               />
               <InputNumber
-                addonBefore="预算"
+                addonBefore="测速超时上限"
                 addonAfter="ms"
                 min={50}
                 value={optModal.editing.budget_ms}
@@ -2331,7 +2330,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                 }
               />
               <InputNumber
-                addonBefore="双栈阈值"
+                addonBefore="双栈延迟容差"
                 addonAfter="ms"
                 min={0}
                 value={optModal.editing.latency_threshold_ms}
@@ -2353,20 +2352,20 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   })
                 }
               />
-              <span>允许探测内网地址（关闭可防 SSRF）</span>
+              <span>允许探测私网地址</span>
             </Space>
           </div>
         )}
       </Modal>
 
-      {/* Rate Limit Modal (arbitrary IPv4 0..=32 & IPv6 0..=128) */}
+      {/* Rate Limit Modal */}
       <Modal
-        title="配置限速与 UDP RRL 防护"
+        title="配置速率限制与 UDP RRL"
         open={rlModal.open}
         onCancel={() => setRlModal({ open: false, editing: null })}
         onOk={async () => {
           const ed = rlModal.editing;
-          if (!ed || !ed.id.trim()) return;
+          if (!ed || !ed.name.trim()) return;
           const ok = await saveResources((r) => {
             const idx = r.rate_limits.findIndex((x) => x.id === ed.id);
             if (idx >= 0) r.rate_limits[idx] = ed;
@@ -2380,36 +2379,28 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <Space wrap>
               <Input
-                addonBefore="ID"
-                style={{ width: 170 }}
-                value={rlModal.editing.id}
-                onChange={(e) =>
-                  setRlModal({ open: true, editing: { ...rlModal.editing!, id: e.target.value } })
-                }
-              />
-              <Input
                 addonBefore="名称"
-                style={{ width: 180 }}
+                style={{ width: 230 }}
                 value={rlModal.editing.name}
                 onChange={(e) =>
                   setRlModal({ open: true, editing: { ...rlModal.editing!, name: e.target.value } })
                 }
               />
               <Select
-                style={{ width: 140 }}
+                style={{ width: 180 }}
                 value={rlModal.editing.mode}
                 onChange={(v) =>
                   setRlModal({ open: true, editing: { ...rlModal.editing!, mode: v } })
                 }
                 options={[
-                  { value: 'udp_rrl', label: 'UDP RRL 防护' },
-                  { value: 'ingress_qps', label: '入口 QPS 限速' },
+                  { value: 'udp_rrl', label: 'UDP 响应限速 (RRL)' },
+                  { value: 'ingress_qps', label: '客户端 QPS 限速' },
                 ]}
               />
             </Space>
             <Space wrap>
               <InputNumber
-                addonBefore="IPv4 掩码 /"
+                addonBefore="IPv4 聚合掩码 /"
                 min={0}
                 max={32}
                 value={rlModal.editing.v4_prefix}
@@ -2421,7 +2412,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                 }
               />
               <InputNumber
-                addonBefore="IPv6 掩码 /"
+                addonBefore="IPv6 聚合掩码 /"
                 min={0}
                 max={128}
                 value={rlModal.editing.v6_prefix}
@@ -2433,7 +2424,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                 }
               />
               <InputNumber
-                addonBefore="最大桶数"
+                addonBefore="最大客户端追踪数"
                 min={256}
                 value={rlModal.editing.max_buckets}
                 onChange={(v) =>
@@ -2447,7 +2438,8 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
             {rlModal.editing.mode === 'udp_rrl' ? (
               <Space wrap>
                 <InputNumber
-                  addonBefore="应答上限/秒"
+                  addonBefore="响应上限"
+                  addonAfter="次/秒"
                   min={1}
                   value={rlModal.editing.responses_per_second}
                   onChange={(v) =>
@@ -2458,7 +2450,8 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   }
                 />
                 <InputNumber
-                  addonBefore="NXDOMAIN/秒"
+                  addonBefore="NXDOMAIN 上限"
+                  addonAfter="次/秒"
                   min={1}
                   value={rlModal.editing.nxdomains_per_second ?? undefined}
                   onChange={(v) =>
@@ -2469,7 +2462,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   }
                 />
                 <InputNumber
-                  addonBefore="滑窗"
+                  addonBefore="统计窗口"
                   addonAfter="秒"
                   min={1}
                   max={60}
@@ -2482,7 +2475,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   }
                 />
                 <InputNumber
-                  addonBefore="Slip (TC=1)"
+                  addonBefore="TC=1 截断比例 (Slip)"
                   min={0}
                   max={100}
                   value={rlModal.editing.slip}
@@ -2497,7 +2490,8 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
             ) : (
               <Space>
                 <InputNumber
-                  addonBefore="QPS 上限"
+                  addonBefore="速率上限"
+                  addonAfter="次/秒"
                   min={1}
                   value={rlModal.editing.qps}
                   onChange={(v) =>
@@ -2505,7 +2499,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   }
                 />
                 <InputNumber
-                  addonBefore="突发容量"
+                  addonBefore="突发令牌数"
                   min={1}
                   value={rlModal.editing.burst}
                   onChange={(v) =>
@@ -2516,7 +2510,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
             )}
             <Select
               mode="tags"
-              placeholder="豁免白名单 CIDR（如 127.0.0.1/32, ::1/128）"
+              placeholder="白名单网段（不限速，如 127.0.0.1/32, ::1/128）"
               value={rlModal.editing.allowlist}
               onChange={(vals) =>
                 setRlModal({ open: true, editing: { ...rlModal.editing!, allowlist: vals } })
@@ -2528,15 +2522,15 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
 
       {/* Cache Entries Drawer */}
       <Drawer
-        title={`缓存条目 · ${cacheDrawer.id}`}
+        title={`缓存条目 · ${cacheDrawer.title}`}
         width={680}
         open={cacheDrawer.open}
-        onClose={() => setCacheDrawer({ open: false, id: '', filter: '', items: [] })}
+        onClose={() => setCacheDrawer({ open: false, id: '', title: '', filter: '', items: [] })}
         extra={
           <Button
             size="small"
             className="rigel-btn rigel-btn-danger"
-            onClick={() => confirmFlushCache(cacheDrawer.id)}
+            onClick={() => confirmFlushCache(cacheDrawer.id, cacheDrawer.title)}
           >
             清空全部
           </Button>
@@ -2548,12 +2542,14 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
             placeholder="按域名筛选"
             value={cacheDrawer.filter}
             onChange={(e) => setCacheDrawer({ ...cacheDrawer, filter: e.target.value })}
-            onPressEnter={() => openCacheEntries(cacheDrawer.id, cacheDrawer.filter)}
+            onPressEnter={() =>
+              openCacheEntries(cacheDrawer.id, cacheDrawer.title, cacheDrawer.filter)
+            }
           />
           <Button
             size="small"
             className="rigel-btn"
-            onClick={() => openCacheEntries(cacheDrawer.id, cacheDrawer.filter)}
+            onClick={() => openCacheEntries(cacheDrawer.id, cacheDrawer.title, cacheDrawer.filter)}
           >
             查询
           </Button>
@@ -2563,10 +2559,19 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
           rowKey="key"
           dataSource={cacheDrawer.items}
           columns={[
-            { title: '域名', dataIndex: 'qname', render: (v: string) => <span className="mono">{v}</span> },
+            {
+              title: '域名',
+              dataIndex: 'qname',
+              render: (v: string) => <span className="mono">{v}</span>,
+            },
             { title: '类型', dataIndex: 'qtype', width: 70 },
-            { title: '剩余 TTL', dataIndex: 'remaining_ttl_secs', width: 90, render: (v: number) => `${v}s` },
-            { title: '命中', dataIndex: 'hits', width: 70 },
+            {
+              title: '剩余 TTL',
+              dataIndex: 'remaining_ttl_secs',
+              width: 110,
+              render: (v: number) => <span className="numeric">{formatDuration(v)}</span>,
+            },
+            { title: '命中次数', dataIndex: 'hits', width: 85 },
             {
               title: '操作',
               width: 80,
@@ -2575,7 +2580,7 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
                   size="small"
                   type="link"
                   danger
-                  onClick={() => confirmFlushCache(cacheDrawer.id, r.qname)}
+                  onClick={() => confirmFlushCache(cacheDrawer.id, cacheDrawer.title, r.qname)}
                 >
                   清除
                 </Button>
@@ -2587,17 +2592,17 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
 
       {/* Optimizer Probes Drawer */}
       <Drawer
-        title={`测速缓存 · ${optDrawer.id}`}
+        title={`测速缓存 · ${optDrawer.title}`}
         width={560}
         open={optDrawer.open}
-        onClose={() => setOptDrawer({ open: false, id: '', items: [] })}
+        onClose={() => setOptDrawer({ open: false, id: '', title: '', items: [] })}
         extra={
           <Button
             size="small"
             className="rigel-btn rigel-btn-danger"
             onClick={async () => {
               const res = await api.flushOptimizer(optDrawer.id);
-              message.success(`已清理 ${res.removed} 条测速记录`);
+              message.success(`已清除 ${res.removed} 条测速记录`);
               setOptDrawer({ ...optDrawer, items: [] });
             }}
           >
@@ -2610,34 +2615,53 @@ export default function ResourcesPage({ config, overview, onSaveConfig, onRefres
           rowKey="ip"
           dataSource={optDrawer.items}
           columns={[
-            { title: 'IP', dataIndex: 'ip', render: (v: string) => <span className="mono">{v}</span> },
+            { title: 'IP 地址', dataIndex: 'ip', render: (v: string) => <span className="mono">{v}</span> },
             {
-              title: '延迟',
+              title: '探测延迟',
               dataIndex: 'rtt_ms',
-              render: (v: number | null, r) => (r.reachable ? formatLatency(v) : <Tag color="red">不可达</Tag>),
+              render: (v: number | null, r) =>
+                r.reachable ? formatLatency(v) : <Tag color="red">不可达</Tag>,
             },
-            { title: '方式', dataIndex: 'method', width: 80 },
-            { title: '缓存时长', dataIndex: 'age_secs', width: 90, render: (v: number) => `${v}s` },
+            {
+              title: '探测方式',
+              dataIndex: 'method',
+              width: 90,
+              render: (v: string) => v.toUpperCase(),
+            },
+            {
+              title: '已缓存时长',
+              dataIndex: 'age_secs',
+              width: 110,
+              render: (v: number) => <span className="numeric">{formatDuration(v)}</span>,
+            },
           ]}
         />
       </Drawer>
 
       {/* Local Discovered Devices Drawer */}
       <Drawer
-        title={`局域网发现设备 · ${devicesDrawer.id}`}
+        title={`局域网已发现设备 · ${devicesDrawer.title}`}
         width={620}
         open={devicesDrawer.open}
-        onClose={() => setDevicesDrawer({ open: false, id: '', items: [] })}
+        onClose={() => setDevicesDrawer({ open: false, title: '', items: [] })}
       >
         <Table
           size="small"
           rowKey="ip"
           dataSource={devicesDrawer.items}
           columns={[
-            { title: 'IP', dataIndex: 'ip', render: (v: string) => <span className="mono">{v}</span> },
+            { title: 'IP 地址', dataIndex: 'ip', render: (v: string) => <span className="mono">{v}</span> },
             { title: '设备主机名', dataIndex: 'hostname' },
-            { title: 'MAC', dataIndex: 'mac', render: (v: string | null) => <span className="mono">{v || '—'}</span> },
-            { title: '发现来源', dataIndex: 'source', render: (v: string) => <Tag>{v}</Tag> },
+            {
+              title: 'MAC 地址',
+              dataIndex: 'mac',
+              render: (v: string | null) => <span className="mono">{v || '—'}</span>,
+            },
+            {
+              title: '发现来源',
+              dataIndex: 'source',
+              render: (v: string) => <Tag>{DEVICE_SOURCE_LABELS[v] ?? v}</Tag>,
+            },
           ]}
         />
       </Drawer>

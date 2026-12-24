@@ -92,6 +92,8 @@ pub enum CompiledLeaf {
     CacheHit(bool),
     UpstreamDegraded { key: String, want: bool },
     Mark { values: Vec<u32>, negate: bool },
+    ClientDevice { matcher: StringMatcher, negate: bool },
+    TimeWindow { start_min: u16, end_min: u16, weekdays: u8, negate: bool },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -683,6 +685,24 @@ fn compile_leaf(leaf: &LeafCondition) -> Result<CompiledLeaf> {
             values: value_to_u32_list(&leaf.value)?,
             negate: matches!(op.as_str(), "ne" | "not_in"),
         }),
+        "client_device" => {
+            let (matcher, negate) = compile_string_matcher(&op, &leaf.value)?;
+            Ok(CompiledLeaf::ClientDevice { matcher, negate })
+        }
+        "time_window" => {
+            let raw = value_to_strings(&leaf.value)
+                .into_iter()
+                .next()
+                .ok_or_else(|| RigelError::Config("time_window requires 'HH:MM-HH:MM'".into()))?;
+            let (start_min, end_min) = parse_time_window(&raw)?;
+            let weekdays = parse_weekdays(leaf.extra.as_deref())?;
+            Ok(CompiledLeaf::TimeWindow {
+                start_min,
+                end_min,
+                weekdays,
+                negate: op == "ne",
+            })
+        }
         other => Err(RigelError::Config(format!(
             "unknown condition field '{other}'"
         ))),
@@ -975,7 +995,93 @@ fn eval_leaf(leaf: &CompiledLeaf, ctx: &mut QueryContext, res: &dyn ResourceLook
         CompiledLeaf::Mark { values, negate } => {
             values.iter().any(|m| ctx.marks.contains(m)) ^ *negate
         }
+        CompiledLeaf::ClientDevice { matcher, negate } => {
+            let hit = ctx
+                .device_name
+                .as_deref()
+                .is_some_and(|d| matcher.is_match(d));
+            if hit ^ *negate {
+                ctx.client_scoped = true;
+            }
+            hit ^ *negate
+        }
+        CompiledLeaf::TimeWindow {
+            start_min,
+            end_min,
+            weekdays,
+            negate,
+        } => {
+            use chrono::{Datelike, Local, Timelike};
+            let now = Local::now();
+            let wd_bit = 1u8 << (now.weekday().num_days_from_monday() as u8);
+            let now_min = (now.hour() * 60 + now.minute()) as u16;
+            let time_ok = if *start_min <= *end_min {
+                now_min >= *start_min && now_min < *end_min
+            } else {
+                // Overnight window (e.g. 22:00-07:00)
+                now_min >= *start_min || now_min < *end_min
+            };
+            let hit = (weekdays & wd_bit != 0) && time_ok;
+            hit ^ *negate
+        }
     }
+}
+
+fn parse_hhmm(raw: &str) -> Result<u16> {
+    let (h_str, m_str) = raw
+        .trim()
+        .split_once(':')
+        .ok_or_else(|| RigelError::Config(format!("invalid time '{raw}', expected HH:MM")))?;
+    let h: u16 = h_str
+        .parse()
+        .map_err(|_| RigelError::Config(format!("invalid hour in '{raw}'")))?;
+    let m: u16 = m_str
+        .parse()
+        .map_err(|_| RigelError::Config(format!("invalid minute in '{raw}'")))?;
+    if h > 24 || m >= 60 || (h == 24 && m > 0) {
+        return Err(RigelError::Config(format!("time '{raw}' out of range")));
+    }
+    Ok(h * 60 + m)
+}
+
+fn parse_time_window(raw: &str) -> Result<(u16, u16)> {
+    let (start_s, end_s) = raw
+        .trim()
+        .split_once('-')
+        .ok_or_else(|| RigelError::Config(format!("invalid time_window '{raw}', expected HH:MM-HH:MM")))?;
+    Ok((parse_hhmm(start_s)?, parse_hhmm(end_s)?))
+}
+
+fn parse_weekdays(extra: Option<&str>) -> Result<u8> {
+    let Some(raw) = extra.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(0b0111_1111); // All 7 days (Mon..Sun)
+    };
+    let mut mask = 0u8;
+    for tok in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let t = tok.trim().to_ascii_lowercase();
+        if t.is_empty() {
+            continue;
+        }
+        let bit = match t.as_str() {
+            "1" | "mon" => 0,
+            "2" | "tue" => 1,
+            "3" | "wed" => 2,
+            "4" | "thu" => 3,
+            "5" | "fri" => 4,
+            "6" | "sat" => 5,
+            "7" | "0" | "sun" => 6,
+            _ => {
+                return Err(RigelError::Config(format!(
+                    "invalid weekday '{tok}' (use 1..7 or mon..sun)"
+                )));
+            }
+        };
+        mask |= 1u8 << bit;
+    }
+    if mask == 0 {
+        mask = 0b0111_1111;
+    }
+    Ok(mask)
 }
 
 /// Strict RFC 3596 / RFC 1035 reverse PTR IP parser.

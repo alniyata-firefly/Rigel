@@ -27,10 +27,14 @@ import {
 } from 'antd';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   CheckCircle2,
   GitBranch,
   LayoutGrid,
+  Play,
   Plus,
+  Route,
   Save,
   Sparkles,
   Trash2,
@@ -39,6 +43,7 @@ import {
 import { api } from '../lib/api';
 import type {
   ConditionExpr,
+  DnsTestResponse,
   NodeConfig,
   OverviewResponse,
   RigelConfig,
@@ -49,6 +54,7 @@ import type {
   WorkflowNode,
 } from '../lib/api';
 import type { HighlightTraceState } from '../App';
+import { formatLatency } from '../lib/units';
 
 interface Props {
   config: RigelConfig | null;
@@ -57,19 +63,68 @@ interface Props {
   dark: boolean;
   highlightTrace: HighlightTraceState | null;
   onClearTrace: () => void;
+  onInspectTrace: (trace: HighlightTraceState) => void;
   onSaveConfig: (next: RigelConfig, reload?: boolean) => Promise<boolean>;
+  onRefresh: () => Promise<void>;
 }
 
 const NODE_TYPE_META: Record<string, { label: string; color: string }> = {
   entry: { label: '请求入口', color: '#3f78d0' },
-  rate_limit: { label: '限速防护', color: '#dc9221' },
+  rate_limit: { label: '速率限制', color: '#dc9221' },
   switch: { label: '条件分支', color: '#5e71d2' },
-  cache: { label: '缓存控制', color: '#2d9370' },
+  cache: { label: 'DNS 缓存', color: '#2d9370' },
   query: { label: '上游查询', color: '#2563eb' },
-  optimize: { label: '优选优化', color: '#0891b2' },
-  transform: { label: '改写动作', color: '#7c3aed' },
-  respond: { label: '应答终点', color: '#dc4e58' },
+  optimize: { label: 'IP 优选', color: '#0891b2' },
+  transform: { label: '报文处理', color: '#7c3aed' },
+  respond: { label: '响应输出', color: '#dc4e58' },
 };
+
+const QTYPE_OPTIONS = [
+  'A',
+  'AAAA',
+  'HTTPS',
+  'SVCB',
+  'CNAME',
+  'PTR',
+  'TXT',
+  'MX',
+  'SRV',
+  'CAA',
+  'NS',
+  'SOA',
+  'ANY',
+];
+const QCLASS_OPTIONS = ['IN', 'CH', 'HS'];
+const PROTOCOL_OPTIONS = [
+  { value: 'udp', label: 'UDP' },
+  { value: 'tcp', label: 'TCP' },
+  { value: 'dot', label: 'DoT' },
+  { value: 'doh', label: 'DoH' },
+  { value: 'doh3', label: 'DoH3' },
+  { value: 'doq', label: 'DoQ' },
+];
+const RCODE_OPTIONS = ['NOERROR', 'NXDOMAIN', 'SERVFAIL', 'REFUSED', 'FORMERR', 'NOTIMP'];
+const IP_CLASS_OPTIONS = [
+  { value: 'global', label: '公网单播' },
+  { value: 'private', label: '局域网私网 (RFC 1918 / ULA)' },
+  { value: 'loopback', label: '本机回环' },
+  { value: 'cgnat', label: '运营商级 NAT (CGNAT)' },
+  { value: 'link_local', label: '链路本地地址' },
+  { value: 'multicast', label: '组播地址' },
+  { value: 'unspecified', label: '未指定 / 黑洞地址' },
+  { value: 'documentation', label: '文档测试地址' },
+  { value: 'benchmark', label: '基准测试地址' },
+];
+const SVCB_PARAM_OPTIONS = ['ipv6hint', 'ipv4hint', 'ech', 'alpn', 'port', 'mandatory'];
+const WEEKDAY_OPTIONS = [
+  { value: '1', label: '周一' },
+  { value: '2', label: '周二' },
+  { value: '3', label: '周三' },
+  { value: '4', label: '周四' },
+  { value: '5', label: '周五' },
+  { value: '6', label: '周六' },
+  { value: '7', label: '周日' },
+];
 
 function getNodePorts(cfg: NodeConfig): { id: string; label: string }[] {
   switch (cfg.type) {
@@ -84,7 +139,7 @@ function getNodePorts(cfg: NodeConfig): { id: string; label: string }[] {
       ];
     case 'switch':
       return [
-        ...(cfg.cases ?? []).map((c) => ({ id: c.id, label: c.label || c.id })),
+        ...(cfg.cases ?? []).map((c) => ({ id: c.id, label: c.label || '条件分支' })),
         { id: 'default', label: '默认分支' },
       ];
     case 'cache':
@@ -93,57 +148,90 @@ function getNodePorts(cfg: NodeConfig): { id: string; label: string }[] {
         { id: 'miss', label: '未命中' },
       ];
     case 'query':
+      // Only show extra degraded port when failover is enabled WITHOUT inline backup_upstreams
+      if (cfg.health?.enabled && (!cfg.backup_upstreams || cfg.backup_upstreams.length === 0)) {
+        return [
+          { id: 'ok', label: '成功' },
+          { id: 'error', label: '失败' },
+          { id: 'degraded', label: '故障转移' },
+        ];
+      }
       return [
         { id: 'ok', label: '成功' },
         { id: 'error', label: '失败' },
-        { id: 'degraded', label: '切备' },
       ];
     case 'respond':
       return [];
   }
 }
 
-function summarizeNode(cfg: NodeConfig): string {
+function summarizeNode(cfg: NodeConfig, config: RigelConfig): string {
+  const findName = <T extends { id: string; name?: string }>(list: T[], id?: string | null) => {
+    if (!id) return '';
+    const item = list.find((x) => x.id === id);
+    return item?.name || id;
+  };
   switch (cfg.type) {
-    case 'entry':
-      return cfg.log_store_id ? `日志库：${cfg.log_store_id}` : '未绑定日志库';
-    case 'rate_limit':
-      return `规则：${cfg.rate_limit_id || '未选择'}`;
+    case 'entry': {
+      const name = findName(config.resources.log_stores, cfg.log_store_id);
+      return name ? `查询日志：${name}` : '未关联查询日志';
+    }
+    case 'rate_limit': {
+      const name = findName(config.resources.rate_limits, cfg.rate_limit_id);
+      return name ? `策略：${name}` : '未绑定速率限制策略';
+    }
     case 'switch':
-      return `${cfg.cases?.length ?? 0} 个条件分支 + 默认`;
-    case 'cache':
-      return `缓存：${cfg.cache_id || '未选择'}`;
+      return `${cfg.cases?.length ?? 0} 条条件分支 · 默认分支`;
+    case 'cache': {
+      const name = findName(config.resources.caches, cfg.cache_id);
+      return name ? `实例：${name}` : '未绑定缓存实例';
+    }
     case 'query': {
-      const ups = (cfg.upstreams ?? []).map((u) => u.upstream_id).join(', ') || '未选择';
+      const primary =
+        (cfg.upstreams ?? [])
+          .map((u) => findName(config.resources.upstreams, u.upstream_id))
+          .join('、') || '未选择上游';
+      const backup = (cfg.backup_upstreams ?? [])
+        .map((u) => findName(config.resources.upstreams, u.upstream_id))
+        .join('、');
       const st =
         cfg.strategy === 'race_merge'
           ? '竞速合并'
           : cfg.strategy === 'weighted'
-            ? '加权轮询'
-            : '单组查询';
-      return `${st} · ${ups}`;
+            ? '加权负载均衡'
+            : '单组转发';
+      return backup && cfg.health?.enabled ? `${st} · 主：${primary} / 备：${backup}` : `${st} · ${primary}`;
     }
-    case 'optimize':
-      return `优选器：${cfg.optimizer_id || '未选择'}`;
+    case 'optimize': {
+      const name = findName(config.resources.optimizers, cfg.optimizer_id);
+      return name ? `优选器：${name}` : '未绑定 IP 优选器';
+    }
     case 'transform': {
       const parts: string[] = [];
       if (cfg.ttl_min != null || cfg.ttl_max != null) parts.push('TTL 钳制');
-      if (cfg.ecs) parts.push('ECS');
-      if (cfg.filter_rdata) parts.push('过滤 IP');
-      if (cfg.strip_svcb_params?.length) parts.push('剥离 SVCB');
-      if (cfg.learn_domain_set_id) parts.push(`学习→${cfg.learn_domain_set_id}`);
-      if (cfg.call_subflow_id) parts.push(`子流程→${cfg.call_subflow_id}`);
-      if (cfg.skip_parent_cache) parts.push('跳过父缓存');
-      return parts.length ? parts.join(' / ') : '无改写项';
+      if (cfg.ecs) parts.push('ECS 处理');
+      if (cfg.filter_rdata) parts.push('异常 IP 过滤');
+      if (cfg.strip_svcb_params?.length) parts.push('移除 SVCB 参数');
+      if (cfg.learn_domain_set_id) {
+        parts.push(`学习至 ${findName(config.resources.domain_sets, cfg.learn_domain_set_id)}`);
+      }
+      if (cfg.call_subflow_id) {
+        const sf = config.workflows.find((w) => w.id === cfg.call_subflow_id);
+        parts.push(`调用子流程 ${sf?.name || cfg.call_subflow_id}`);
+      }
+      if (cfg.skip_parent_cache) parts.push('跳过父级缓存');
+      return parts.length ? parts.join(' / ') : '未配置处理项';
     }
     case 'respond': {
+      const localName = findName(config.resources.local_dns, cfg.local_dns_id);
+      const adName = findName(config.resources.adblocks, cfg.adblock_id);
       const map: Record<string, string> = {
         passthrough: '透传响应',
-        local_dns: `本地解析 (${cfg.local_dns_id || '-'})`,
-        adblock_rewrite: `广告改写/拦截 (${cfg.adblock_id || '-'})`,
+        local_dns: localName ? `本地解析 · ${localName}` : '本地解析',
+        adblock_rewrite: adName ? `广告拦截与改写 · ${adName}` : '广告拦截与改写',
         reject: `拒答 ${cfg.rcode || 'REFUSED'}`,
-        black_hole: '黑洞 IP',
-        static_rr: '静态记录',
+        black_hole: '黑洞地址响应',
+        static_rr: '静态记录响应',
         drop: '静默丢弃',
       };
       return map[cfg.mode] ?? cfg.mode;
@@ -153,6 +241,7 @@ function summarizeNode(cfg: NodeConfig): string {
 
 interface RigelNodeData extends Record<string, unknown> {
   wfNode: WorkflowNode;
+  summary: string;
   degraded: boolean;
   traced: boolean;
   traceElapsedUs?: number;
@@ -175,33 +264,29 @@ function RigelFlowNode({ data, selected }: NodeProps<Node<RigelNodeData>>) {
         <span className="rf-node-type-pill" style={{ borderColor: meta.color, color: meta.color }}>
           {meta.label}
         </span>
-        {data.degraded && <Tag color="orange" style={{ margin: 0 }}>切备</Tag>}
+        {data.degraded && (
+          <Tag color="orange" style={{ margin: 0 }}>
+            故障转移中
+          </Tag>
+        )}
         {data.traced && data.traceElapsedUs != null && (
           <span className="numeric" style={{ fontSize: 11, color: 'var(--accent)' }}>
-            {data.traceElapsedUs} µs
+            {formatLatency(data.traceElapsedUs / 1000)}
           </span>
         )}
       </div>
       <div className="rf-node-body">
         <div style={{ fontWeight: 600, color: 'var(--ink)', fontSize: 13 }}>
-          {wfNode.label || wfNode.id}
+          {wfNode.label || meta.label}
         </div>
-        <div className="mono" style={{ fontSize: 11, color: 'var(--faint)' }}>
-          {wfNode.id}
-        </div>
-        <div style={{ marginTop: 4, fontSize: 12 }}>{summarizeNode(wfNode.config)}</div>
+        <div style={{ marginTop: 4, fontSize: 12 }}>{data.summary}</div>
       </div>
       {ports.length > 0 && (
         <div className="rf-node-ports">
           {ports.map((p) => (
             <div className="rf-port-row" key={p.id}>
               <span>{p.label}</span>
-              <Handle
-                type="source"
-                position={Position.Right}
-                id={p.id}
-                style={{ right: -6 }}
-              />
+              <Handle type="source" position={Position.Right} id={p.id} style={{ right: -6 }} />
             </div>
           ))}
         </div>
@@ -223,8 +308,8 @@ function defaultNodeConfig(type: NodeConfig['type'], config: RigelConfig): NodeC
         type: 'switch',
         cases: [
           {
-            id: 'case_1',
-            label: '分支条件',
+            id: `case_${Date.now().toString(36).slice(-4)}`,
+            label: '域名匹配分支',
             condition: { logic: 'rule', field: 'qname', op: 'suffix', value: 'example.com' },
           },
         ],
@@ -238,6 +323,8 @@ function defaultNodeConfig(type: NodeConfig['type'], config: RigelConfig): NodeC
         upstreams: config.resources.upstreams[0]
           ? [{ upstream_id: config.resources.upstreams[0].id, weight: 1 }]
           : [],
+        backup_upstreams: [],
+        skip_cache_on_failover: true,
         health: {
           enabled: false,
           failure_threshold: 3,
@@ -303,6 +390,65 @@ function autoLayoutWorkflow(wf: WorkflowConfig): WorkflowConfig {
   };
 }
 
+function operatorDisplayLabel(field: string, op: string, baseMap: Map<string, string>): string {
+  if (field === 'qname' && op === 'in_dataset') return '命中域名集';
+  if (field === 'qname' && op === 'not_in_dataset') return '未命中域名集';
+  if ((field === 'client_ip' || field === 'resp_ip' || field === 'ptr_ip') && op === 'in_dataset') {
+    return '命中 IP 规则集';
+  }
+  if (
+    (field === 'client_ip' || field === 'resp_ip' || field === 'ptr_ip') &&
+    op === 'all_in_dataset'
+  ) {
+    return '全部命中 IP 规则集';
+  }
+  if (
+    (field === 'client_ip' || field === 'resp_ip' || field === 'ptr_ip') &&
+    op === 'not_in_dataset'
+  ) {
+    return '未命中 IP 规则集';
+  }
+  if (field === 'time_window' && op === 'eq') return '位于时段内';
+  if (field === 'time_window' && op === 'ne') return '位于时段外';
+  return baseMap.get(op) ?? op;
+}
+
+function RegexTester({ pattern }: { pattern: string }) {
+  const [sample, setSample] = useState('');
+  const check = useMemo(() => {
+    if (!pattern.trim()) return { valid: true, matched: null as boolean | null, err: '' };
+    try {
+      const re = new RegExp(pattern, 'i');
+      return { valid: true, matched: sample ? re.test(sample) : null, err: '' };
+    } catch (e) {
+      return { valid: false, matched: null, err: e instanceof Error ? e.message : '正则语法错误' };
+    }
+  }, [pattern, sample]);
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+      {!check.valid && (
+        <div style={{ fontSize: 11.5, color: 'var(--danger)' }}>正则语法无效：{check.err}</div>
+      )}
+      {check.valid && pattern.trim() && (
+        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+          <Input
+            size="small"
+            value={sample}
+            onChange={(e) => setSample(e.target.value)}
+            placeholder="即时测试正则（输入样例域名或文本）"
+          />
+          {check.matched !== null && (
+            <Tag color={check.matched ? 'green' : 'default'} style={{ margin: 0 }}>
+              {check.matched ? '命中' : '未命中'}
+            </Tag>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ConditionEditor({
   expr,
   onChange,
@@ -323,18 +469,50 @@ function ConditionEditor({
     return m;
   }, [schema]);
 
+  const groupedFieldOptions = useMemo(() => {
+    const groups = new Map<string, { value: string; label: string }[]>();
+    for (const f of fields) {
+      const arr = groups.get(f.group) ?? [];
+      arr.push({ value: f.id, label: f.label });
+      groups.set(f.group, arr);
+    }
+    return Array.from(groups.entries()).map(([label, options]) => ({ label, options }));
+  }, [fields]);
+
+  const failoverQueryOptions = useMemo(() => {
+    const out: { value: string; label: string }[] = [];
+    for (const wf of config.workflows) {
+      for (const n of wf.nodes) {
+        if (n.config.type === 'query' && n.config.health?.enabled) {
+          out.push({
+            value: `${wf.id}:${n.id}`,
+            label: `${wf.name || wf.id} · ${n.label || '上游查询'}`,
+          });
+        }
+      }
+    }
+    return out;
+  }, [config]);
+
   if (expr.logic === 'all' || expr.logic === 'any') {
     return (
       <div className="cond-group">
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 6,
+          }}
+        >
           <Select
             size="small"
-            style={{ width: 140 }}
+            style={{ width: 146 }}
             value={expr.logic}
             onChange={(v) => onChange({ logic: v as 'all' | 'any', items: expr.items })}
             options={[
-              { value: 'all', label: '满足全部 (AND)' },
-              { value: 'any', label: '满足任一 (OR)' },
+              { value: 'all', label: '同时满足全部' },
+              { value: 'any', label: '满足任意一条' },
             ]}
           />
           <Space size={4}>
@@ -351,7 +529,7 @@ function ConditionEditor({
                 })
               }
             >
-              加条件
+              添加条件
             </Button>
             {depth < 2 && (
               <Button
@@ -370,7 +548,7 @@ function ConditionEditor({
                   })
                 }
               >
-                加子组
+                添加条件组
               </Button>
             )}
           </Space>
@@ -411,7 +589,7 @@ function ConditionEditor({
     return (
       <div className="cond-group" style={{ borderLeftColor: 'var(--warning)' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <Tag color="orange">取反 (NOT)</Tag>
+          <Tag color="orange">条件取反</Tag>
           <Button size="small" type="text" onClick={() => onChange(expr.item)}>
             取消取反
           </Button>
@@ -427,9 +605,12 @@ function ConditionEditor({
     );
   }
 
-  // Leaf rule
   const fieldDef = fields.find((f) => f.id === expr.field);
   const availOps = fieldDef?.operators ?? ['eq', 'in', 'suffix', 'contains', 'regex'];
+  const isBoolField = fieldDef?.value_kind === 'boolean';
+
+  const toStrArray = (v: unknown): string[] =>
+    Array.isArray(v) ? v.map(String) : typeof v === 'string' && v ? [v] : [];
 
   const renderValueControl = () => {
     if (expr.op === 'in_adblock' || expr.op === 'not_in_adblock') {
@@ -437,7 +618,7 @@ function ConditionEditor({
         <Select
           size="small"
           style={{ width: '100%' }}
-          placeholder="选择广告规则资源"
+          placeholder="选择广告过滤规则"
           value={typeof expr.value === 'string' ? expr.value : undefined}
           onChange={(v) => onChange({ ...expr, value: v })}
           options={config.resources.adblocks.map((a) => ({ value: a.id, label: a.name || a.id }))}
@@ -474,13 +655,25 @@ function ConditionEditor({
         />
       );
     }
+    if (expr.op === 'in_cidr' || expr.op === 'not_in_cidr' || expr.op === 'all_in_cidr') {
+      return (
+        <Select
+          size="small"
+          mode="tags"
+          style={{ width: '100%' }}
+          placeholder="输入 IPv4/IPv6 CIDR 网段后回车，如 192.168.1.0/24"
+          value={toStrArray(expr.value)}
+          onChange={(vals) => onChange({ ...expr, value: vals })}
+        />
+      );
+    }
     if (expr.op === 'classifier_group') {
       return (
         <Space style={{ width: '100%' }}>
           <Select
             size="small"
-            style={{ width: 160 }}
-            placeholder="分流规则集"
+            style={{ width: 170 }}
+            placeholder="选择国内外分流规则集"
             value={expr.extra ?? undefined}
             onChange={(v) => onChange({ ...expr, extra: v })}
             options={config.resources.domain_sets
@@ -489,18 +682,183 @@ function ConditionEditor({
           />
           <Select
             size="small"
-            style={{ width: 110 }}
+            style={{ width: 100 }}
             value={typeof expr.value === 'string' ? expr.value : 'cn'}
             onChange={(v) => onChange({ ...expr, value: v })}
             options={[
-              { value: 'cn', label: '国内 (cn)' },
-              { value: 'foreign', label: '海外 (foreign)' },
+              { value: 'cn', label: '国内' },
+              { value: 'foreign', label: '海外' },
             ]}
           />
         </Space>
       );
     }
-    if (fieldDef?.value_kind === 'boolean') {
+    if (fieldDef?.value_kind === 'select_family') {
+      return (
+        <Select
+          size="small"
+          style={{ width: '100%' }}
+          value={typeof expr.value === 'string' ? expr.value : 'ipv4'}
+          onChange={(v) => onChange({ ...expr, value: v })}
+          options={[
+            { value: 'ipv4', label: 'IPv4' },
+            { value: 'ipv6', label: 'IPv6' },
+          ]}
+        />
+      );
+    }
+    if (fieldDef?.value_kind === 'qtype_list') {
+      return (
+        <Select
+          size="small"
+          mode="tags"
+          style={{ width: '100%' }}
+          placeholder="选择或输入记录类型"
+          value={toStrArray(expr.value)}
+          onChange={(vals) => onChange({ ...expr, value: vals })}
+          options={QTYPE_OPTIONS.map((t) => ({ value: t, label: t }))}
+        />
+      );
+    }
+    if (fieldDef?.value_kind === 'qclass_list') {
+      return (
+        <Select
+          size="small"
+          mode="multiple"
+          style={{ width: '100%' }}
+          value={toStrArray(expr.value)}
+          onChange={(vals) => onChange({ ...expr, value: vals })}
+          options={QCLASS_OPTIONS.map((t) => ({ value: t, label: t }))}
+        />
+      );
+    }
+    if (fieldDef?.value_kind === 'protocol_list') {
+      return (
+        <Select
+          size="small"
+          mode="multiple"
+          style={{ width: '100%' }}
+          value={toStrArray(expr.value)}
+          onChange={(vals) => onChange({ ...expr, value: vals })}
+          options={PROTOCOL_OPTIONS}
+        />
+      );
+    }
+    if (fieldDef?.value_kind === 'listener_list') {
+      return (
+        <Select
+          size="small"
+          mode="multiple"
+          style={{ width: '100%' }}
+          placeholder="选择监听端口"
+          value={toStrArray(expr.value)}
+          onChange={(vals) => onChange({ ...expr, value: vals })}
+          options={config.listeners.map((l) => ({
+            value: l.id,
+            label: `${l.protocol.toUpperCase()} ${l.listen}`,
+          }))}
+        />
+      );
+    }
+    if (fieldDef?.value_kind === 'rcode_list') {
+      return (
+        <Select
+          size="small"
+          mode="multiple"
+          style={{ width: '100%' }}
+          value={toStrArray(expr.value)}
+          onChange={(vals) => onChange({ ...expr, value: vals })}
+          options={RCODE_OPTIONS.map((r) => ({ value: r, label: r }))}
+        />
+      );
+    }
+    if (fieldDef?.value_kind === 'ip_class_list') {
+      return (
+        <Select
+          size="small"
+          mode="multiple"
+          style={{ width: '100%' }}
+          placeholder="选择 IP 地址类型"
+          value={toStrArray(expr.value)}
+          onChange={(vals) => onChange({ ...expr, value: vals })}
+          options={IP_CLASS_OPTIONS}
+        />
+      );
+    }
+    if (fieldDef?.value_kind === 'svcb_list') {
+      return (
+        <Select
+          size="small"
+          mode="tags"
+          style={{ width: '100%' }}
+          value={toStrArray(expr.value)}
+          onChange={(vals) => onChange({ ...expr, value: vals })}
+          options={SVCB_PARAM_OPTIONS.map((s) => ({ value: s, label: s }))}
+        />
+      );
+    }
+    if (fieldDef?.value_kind === 'failover_node') {
+      return (
+        <Select
+          size="small"
+          style={{ width: '100%' }}
+          placeholder="选择启用健康检查的上游查询节点"
+          value={typeof expr.value === 'string' ? expr.value : undefined}
+          onChange={(v) => onChange({ ...expr, value: v })}
+          options={failoverQueryOptions}
+        />
+      );
+    }
+    if (fieldDef?.value_kind === 'doh_header') {
+      return (
+        <Space direction="vertical" size={4} style={{ width: '100%' }}>
+          <Input
+            size="small"
+            addonBefore="请求头名"
+            placeholder="例如 X-Client-Group"
+            value={expr.extra ?? ''}
+            onChange={(e) => onChange({ ...expr, extra: e.target.value || null })}
+          />
+          <Input
+            size="small"
+            addonBefore="匹配值"
+            placeholder="输入请求头匹配内容"
+            value={String(expr.value ?? '')}
+            onChange={(e) => onChange({ ...expr, value: e.target.value })}
+          />
+          {(expr.op === 'regex' || expr.op === 'not_regex') && (
+            <RegexTester pattern={String(expr.value ?? '')} />
+          )}
+        </Space>
+      );
+    }
+    if (fieldDef?.value_kind === 'time_window') {
+      const days = (expr.extra ?? '1,2,3,4,5,6,7')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      return (
+        <Space direction="vertical" size={4} style={{ width: '100%' }}>
+          <Input
+            size="small"
+            addonBefore="时段"
+            placeholder="HH:MM-HH:MM，如 22:00-07:00"
+            value={String(expr.value ?? '22:00-07:00')}
+            onChange={(e) => onChange({ ...expr, value: e.target.value })}
+          />
+          <Select
+            size="small"
+            mode="multiple"
+            style={{ width: '100%' }}
+            placeholder="生效星期（留空为每天）"
+            value={days}
+            onChange={(vals) => onChange({ ...expr, extra: vals.join(',') || null })}
+            options={WEEKDAY_OPTIONS}
+          />
+        </Space>
+      );
+    }
+    if (isBoolField) {
       return (
         <Select
           size="small"
@@ -508,8 +866,8 @@ function ConditionEditor({
           value={Boolean(expr.value)}
           onChange={(v) => onChange({ ...expr, value: v })}
           options={[
-            { value: true, label: '是 (true)' },
-            { value: false, label: '否 (false)' },
+            { value: true, label: '是' },
+            { value: false, label: '否' },
           ]}
         />
       );
@@ -534,7 +892,7 @@ function ConditionEditor({
             <Select
               size="small"
               style={{ width: '100%' }}
-              placeholder="选择 ASN 映射 IP 规则集"
+              placeholder="选择含 ASN 映射的 IP 规则集"
               value={expr.extra ?? undefined}
               onChange={(v) => onChange({ ...expr, extra: v })}
               options={config.resources.ip_sets.map((i) => ({
@@ -558,34 +916,21 @@ function ConditionEditor({
         </Space>
       );
     }
-    if (fieldDef?.value_kind === 'string_list') {
-      const arr = Array.isArray(expr.value)
-        ? expr.value.map(String)
-        : typeof expr.value === 'string' && expr.value
-          ? [expr.value]
-          : [];
-      return (
-        <Select
-          size="small"
-          mode="tags"
-          style={{ width: '100%' }}
-          value={arr}
-          placeholder="输入后回车添加多项"
-          onChange={(vals) => onChange({ ...expr, value: vals })}
-        />
-      );
-    }
+    const strVal = Array.isArray(expr.value) ? expr.value.join(', ') : String(expr.value ?? '');
     return (
-      <Input
-        size="small"
-        value={Array.isArray(expr.value) ? expr.value.join(', ') : String(expr.value ?? '')}
-        placeholder={
-          expr.op === 'regex' || expr.op === 'not_regex'
-            ? '输入 Rust 线性时间正则表达式，如 ^api-[0-9]+\\.example\\.com$'
-            : '输入匹配值'
-        }
-        onChange={(e) => onChange({ ...expr, value: e.target.value })}
-      />
+      <Space direction="vertical" size={4} style={{ width: '100%' }}>
+        <Input
+          size="small"
+          value={strVal}
+          placeholder={
+            expr.op === 'regex' || expr.op === 'not_regex'
+              ? '输入线性时间正则表达式，如 ^api-[0-9]+\\.example\\.com$'
+              : '输入匹配内容'
+          }
+          onChange={(e) => onChange({ ...expr, value: e.target.value })}
+        />
+        {(expr.op === 'regex' || expr.op === 'not_regex') && <RegexTester pattern={strVal} />}
+      </Space>
     );
   };
 
@@ -594,46 +939,51 @@ function ConditionEditor({
       <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
         <Select
           size="small"
-          style={{ flex: 1, minWidth: 130 }}
+          style={{ flex: 1, minWidth: 145 }}
           value={expr.field}
           showSearch
           optionFilterProp="label"
           onChange={(f) => {
             const nextField = fields.find((x) => x.id === f);
             const nextOp = nextField?.operators[0] ?? 'eq';
-            onChange({
-              logic: 'rule',
-              field: f,
-              op: nextOp,
-              value: nextField?.value_kind === 'boolean' ? true : '',
-            });
+            let defVal: unknown = '';
+            if (nextField?.value_kind === 'boolean') defVal = true;
+            else if (nextField?.value_kind === 'select_family') defVal = 'ipv4';
+            else if (nextField?.value_kind === 'time_window') defVal = '22:00-07:00';
+            else if (nextField?.value_kind?.endsWith('_list')) defVal = [];
+            onChange({ logic: 'rule', field: f, op: nextOp, value: defVal });
           }}
-          options={fields.map((f) => ({ value: f.id, label: `${f.label} (${f.group})` }))}
+          options={groupedFieldOptions}
         />
-        <Select
-          size="small"
-          style={{ width: 130 }}
-          value={expr.op}
-          onChange={(op) => onChange({ ...expr, op })}
-          options={availOps.map((o) => ({ value: o, label: opLabelMap.get(o) ?? o }))}
-        />
+        {!isBoolField && (
+          <Select
+            size="small"
+            style={{ width: 136 }}
+            value={expr.op}
+            onChange={(op) => onChange({ ...expr, op })}
+            options={availOps.map((o) => ({
+              value: o,
+              label: operatorDisplayLabel(expr.field, o, opLabelMap),
+            }))}
+          />
+        )}
         {depth < 2 && (
           <Space size={2}>
             <Button
               size="small"
               type="text"
               onClick={() => onChange({ logic: 'all', items: [expr] })}
-              title="转为 AND 组合"
+              title="转为组合条件"
             >
-              AND
+              组合
             </Button>
             <Button
               size="small"
               type="text"
               onClick={() => onChange({ logic: 'not', item: expr })}
-              title="取反"
+              title="条件取反"
             >
-              NOT
+              取反
             </Button>
           </Space>
         )}
@@ -650,24 +1000,34 @@ export default function FlowPage({
   dark,
   highlightTrace,
   onClearTrace,
+  onInspectTrace,
   onSaveConfig,
+  onRefresh,
 }: Props) {
   const [draft, setDraft] = useState<RigelConfig | null>(null);
   const [activeWfId, setActiveWfId] = useState<string>('');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [validating, setValidating] = useState(false);
+  const [switchingFailover, setSwitchingFailover] = useState(false);
   const [validationMsg, setValidationMsg] = useState<{
     ok: boolean;
     text: string;
     warnings?: string[];
   } | null>(null);
   const [newWfOpen, setNewWfOpen] = useState(false);
-  const [newWfId, setNewWfId] = useState('');
   const [newWfName, setNewWfName] = useState('');
   const [newWfSubflow, setNewWfSubflow] = useState(false);
 
-  // Sync draft when config loads or changes from server
+  // Integrated DNS Resolve Test Drawer (moved from Overview -> Flow canvas)
+  const [testOpen, setTestOpen] = useState(false);
+  const [testDomain, setTestDomain] = useState('www.baidu.com');
+  const [testQtype, setTestQtype] = useState('A');
+  const [testClientIp, setTestClientIp] = useState('');
+  const [testProtocol, setTestProtocol] = useState('udp');
+  const [testLoading, setTestLoading] = useState(false);
+  const [testResult, setTestResult] = useState<DnsTestResponse | null>(null);
+
   useEffect(() => {
     if (!config) return;
     setDraft(structuredClone(config));
@@ -678,9 +1038,11 @@ export default function FlowPage({
     );
   }, [config]);
 
-  // If user jumped from Overview/Logs trace, switch to that workflow automatically
   useEffect(() => {
-    if (highlightTrace?.workflowId && draft?.workflows.some((w) => w.id === highlightTrace.workflowId)) {
+    if (
+      highlightTrace?.workflowId &&
+      draft?.workflows.some((w) => w.id === highlightTrace.workflowId)
+    ) {
       setActiveWfId(highlightTrace.workflowId);
     }
   }, [highlightTrace, draft]);
@@ -693,9 +1055,7 @@ export default function FlowPage({
   const degradedNodeSet = useMemo(() => {
     const s = new Set<string>();
     for (const f of overview?.resources.failovers ?? []) {
-      if (f.degraded && f.workflow_id === activeWfId) {
-        s.add(f.node_id);
-      }
+      if (f.degraded && f.workflow_id === activeWfId) s.add(f.node_id);
     }
     return s;
   }, [overview, activeWfId]);
@@ -704,9 +1064,7 @@ export default function FlowPage({
     const m = new Map<string, number>();
     if (!highlightTrace || highlightTrace.workflowId !== activeWfId) return m;
     for (const hop of highlightTrace.hops) {
-      if (hop.workflow === activeWfId) {
-        m.set(hop.node_id, hop.elapsed_us);
-      }
+      if (hop.workflow === activeWfId) m.set(hop.node_id, hop.elapsed_us);
     }
     return m;
   }, [highlightTrace, activeWfId]);
@@ -723,19 +1081,20 @@ export default function FlowPage({
   }, [highlightTrace, activeWfId]);
 
   const rfNodesInitial: Node<RigelNodeData>[] = useMemo(() => {
-    if (!activeWf) return [];
+    if (!activeWf || !draft) return [];
     return activeWf.nodes.map((n) => ({
       id: n.id,
       type: 'rigelNode',
       position: { x: n.position?.x ?? 80, y: n.position?.y ?? 80 },
       data: {
         wfNode: n,
+        summary: summarizeNode(n.config, draft),
         degraded: degradedNodeSet.has(n.id),
         traced: traceNodeMap.has(n.id),
         traceElapsedUs: traceNodeMap.get(n.id),
       },
     }));
-  }, [activeWf, degradedNodeSet, traceNodeMap]);
+  }, [activeWf, draft, degradedNodeSet, traceNodeMap]);
 
   const rfEdgesInitial: Edge[] = useMemo(() => {
     if (!activeWf) return [];
@@ -797,7 +1156,10 @@ export default function FlowPage({
         ...wf,
         nodes: wf.nodes.map((n) =>
           n.id === node.id
-            ? { ...n, position: { x: Math.round(node.position.x), y: Math.round(node.position.y) } }
+            ? {
+                ...n,
+                position: { x: Math.round(node.position.x), y: Math.round(node.position.y) },
+              }
             : n,
         ),
       }));
@@ -809,9 +1171,8 @@ export default function FlowPage({
     (conn: Connection) => {
       if (!conn.source || !conn.target) return;
       const fromPort = conn.sourceHandle || 'out';
-      const edgeId = `e_${conn.source}_${fromPort}_${conn.target}_${Date.now() % 10000}`;
+      const edgeId = `e_${Date.now().toString(36)}_${Math.floor(Math.random() * 1000)}`;
       updateActiveWorkflow((wf) => {
-        // One outgoing edge per port: replace existing edge on the same (from_node, from_port)
         const filtered = wf.edges.filter(
           (e) => !(e.from_node === conn.source && e.from_port === fromPort),
         );
@@ -830,9 +1191,13 @@ export default function FlowPage({
 
   const handleEdgeClick = useCallback(
     (_: unknown, edge: Edge) => {
+      const fromNode = activeWf?.nodes.find((n) => n.id === edge.source);
+      const toNode = activeWf?.nodes.find((n) => n.id === edge.target);
+      const fromLabel = fromNode?.label || NODE_TYPE_META[fromNode?.config.type ?? '']?.label || '节点';
+      const toLabel = toNode?.label || NODE_TYPE_META[toNode?.config.type ?? '']?.label || '节点';
       Modal.confirm({
         title: '删除连线',
-        content: `确认删除连线 ${edge.source} (${edge.sourceHandle ?? 'out'}) → ${edge.target}？`,
+        content: `确认删除「${fromLabel}」到「${toLabel}」的连线？`,
         okText: '删除',
         cancelText: '取消',
         onOk: () => {
@@ -843,7 +1208,7 @@ export default function FlowPage({
         },
       });
     },
-    [updateActiveWorkflow],
+    [activeWf, updateActiveWorkflow],
   );
 
   const addNewNode = (type: NodeConfig['type']) => {
@@ -852,7 +1217,7 @@ export default function FlowPage({
       message.warning('每个工作流仅允许一个请求入口节点');
       return;
     }
-    const id = `${type}_${Date.now().toString(36).slice(-4)}`;
+    const id = `${type}_${Date.now().toString(36).slice(-5)}`;
     const maxX = activeWf.nodes.reduce((m, n) => Math.max(m, n.position?.x ?? 0), 0);
     const node: WorkflowNode = {
       id,
@@ -867,11 +1232,12 @@ export default function FlowPage({
   const applyPresetTemplate = (kind: 'simple' | 'dual') => {
     if (!draft || !activeWf) return;
     const up0 = draft.resources.upstreams[0]?.id ?? '';
+    const up1 = draft.resources.upstreams[1]?.id ?? up0;
     const cache0 = draft.resources.caches[0]?.id ?? '';
     const ad0 = draft.resources.adblocks[0]?.id ?? '';
     const log0 = draft.resources.log_stores[0]?.id ?? null;
     if (!up0) {
-      message.warning('请先在“资源管理 -> 上游服务器”中创建至少一个上游组');
+      message.warning('请先在「资源管理 -> 上游服务器」中创建至少一个上游组');
       return;
     }
     Modal.confirm({
@@ -884,7 +1250,7 @@ export default function FlowPage({
           const nodesList: WorkflowNode[] = [
             { id: 'entry', label: '请求入口', position: { x: 40, y: 180 }, config: { type: 'entry', log_store_id: log0 } },
             ...(cache0
-              ? [{ id: 'cache_1', label: '响应缓存', position: { x: 320, y: 180 }, config: { type: 'cache' as const, cache_id: cache0 } }]
+              ? [{ id: 'cache_1', label: 'DNS 缓存', position: { x: 320, y: 180 }, config: { type: 'cache' as const, cache_id: cache0 } }]
               : []),
             {
               id: 'query_1',
@@ -892,7 +1258,7 @@ export default function FlowPage({
               position: { x: 600, y: 200 },
               config: { type: 'query', strategy: 'single', upstreams: [{ upstream_id: up0, weight: 1 }] },
             },
-            { id: 'resp_1', label: '透传返回', position: { x: 900, y: 180 }, config: { type: 'respond', mode: 'passthrough' } },
+            { id: 'resp_1', label: '响应输出', position: { x: 900, y: 180 }, config: { type: 'respond', mode: 'passthrough' } },
           ];
           const edgesList: WorkflowEdge[] = cache0
             ? [
@@ -909,12 +1275,11 @@ export default function FlowPage({
               ];
           updateActiveWorkflow((wf) => autoLayoutWorkflow({ ...wf, nodes: nodesList, edges: edgesList }));
         } else {
-          const up1 = draft.resources.upstreams[1]?.id ?? up0;
           const nodesList: WorkflowNode[] = [
             { id: 'entry', label: '请求入口', position: { x: 40, y: 200 }, config: { type: 'entry', log_store_id: log0 } },
             {
               id: 'sw',
-              label: '广告与分流',
+              label: '条件分支',
               position: { x: 320, y: 180 },
               config: {
                 type: 'switch',
@@ -933,7 +1298,7 @@ export default function FlowPage({
               ? [
                   {
                     id: 'resp_ad',
-                    label: '拦截返回',
+                    label: '拦截响应',
                     position: { x: 640, y: 40 },
                     config: {
                       type: 'respond' as const,
@@ -947,12 +1312,14 @@ export default function FlowPage({
               : []),
             {
               id: 'q_main',
-              label: '主上游查询',
+              label: '主备上游查询',
               position: { x: 640, y: 220 },
               config: {
                 type: 'query',
                 strategy: 'single',
                 upstreams: [{ upstream_id: up0, weight: 1 }],
+                backup_upstreams: [{ upstream_id: up1, weight: 1 }],
+                skip_cache_on_failover: true,
                 health: {
                   enabled: true,
                   failure_threshold: 3,
@@ -962,23 +1329,14 @@ export default function FlowPage({
                 },
               },
             },
-            {
-              id: 'q_backup',
-              label: '备线查询',
-              position: { x: 940, y: 340 },
-              config: { type: 'query', strategy: 'single', upstreams: [{ upstream_id: up1, weight: 1 }] },
-            },
-            { id: 'resp_ok', label: '正常返回', position: { x: 1200, y: 220 }, config: { type: 'respond', mode: 'passthrough' } },
+            { id: 'resp_ok', label: '响应输出', position: { x: 980, y: 220 }, config: { type: 'respond', mode: 'passthrough' } },
           ];
           const edgesList: WorkflowEdge[] = [
             { id: 'e1', from_node: 'entry', from_port: 'out', to_node: 'sw' },
             ...(ad0 ? [{ id: 'e2', from_node: 'sw', from_port: 'ad', to_node: 'resp_ad' }] : []),
             { id: 'e3', from_node: 'sw', from_port: 'default', to_node: 'q_main' },
             { id: 'e4', from_node: 'q_main', from_port: 'ok', to_node: 'resp_ok' },
-            { id: 'e5', from_node: 'q_main', from_port: 'degraded', to_node: 'q_backup' },
-            { id: 'e6', from_node: 'q_main', from_port: 'error', to_node: 'q_backup' },
-            { id: 'e7', from_node: 'q_backup', from_port: 'ok', to_node: 'resp_ok' },
-            { id: 'e8', from_node: 'q_backup', from_port: 'error', to_node: 'resp_ok' },
+            { id: 'e5', from_node: 'q_main', from_port: 'error', to_node: 'resp_ok' },
           ];
           updateActiveWorkflow((wf) => autoLayoutWorkflow({ ...wf, nodes: nodesList, edges: edgesList }));
         }
@@ -995,17 +1353,14 @@ export default function FlowPage({
       if (res.valid) {
         setValidationMsg({
           ok: true,
-          text: '静态校验通过：所有工作流均为合法 DAG，引用与正则语法有效',
+          text: '静态校验通过：所有流程为合法无环图，资源引用与正则语法有效',
           warnings: res.validation?.warnings ?? [],
         });
       } else {
         setValidationMsg({ ok: false, text: res.error || '配置校验未通过' });
       }
     } catch (err) {
-      setValidationMsg({
-        ok: false,
-        text: err instanceof Error ? err.message : '校验接口异常',
-      });
+      setValidationMsg({ ok: false, text: err instanceof Error ? err.message : '校验接口异常' });
     } finally {
       setValidating(false);
     }
@@ -1024,25 +1379,26 @@ export default function FlowPage({
 
   const createWorkflow = () => {
     if (!draft) return;
-    const id = newWfId.trim();
-    if (!id || draft.workflows.some((w) => w.id === id)) {
-      message.error('工作流 ID 不能为空且不可重复');
+    const name = newWfName.trim();
+    if (!name) {
+      message.error('请输入工作流名称');
       return;
     }
+    const id = `wf_${Date.now().toString(36)}`;
     const wf: WorkflowConfig = {
       id,
-      name: newWfName.trim() || id,
+      name,
       is_subflow: newWfSubflow,
       nodes: [
         {
           id: 'entry',
           label: '请求入口',
           position: { x: 60, y: 180 },
-          config: { type: 'entry', log_store_id: null },
+          config: { type: 'entry', log_store_id: draft.resources.log_stores[0]?.id ?? null },
         },
         {
           id: 'resp',
-          label: '透传返回',
+          label: '响应输出',
           position: { x: 420, y: 180 },
           config: { type: 'respond', mode: 'passthrough' },
         },
@@ -1052,15 +1408,43 @@ export default function FlowPage({
     setDraft({ ...draft, workflows: [...draft.workflows, wf] });
     setActiveWfId(id);
     setNewWfOpen(false);
-    setNewWfId('');
     setNewWfName('');
     setNewWfSubflow(false);
+  };
+
+  const runResolveTest = async () => {
+    const dom = testDomain.trim();
+    if (!dom) return;
+    setTestLoading(true);
+    try {
+      const res = await api.dnsTest({
+        domain: dom,
+        qtype: testQtype,
+        workflow: activeWf && !activeWf.is_subflow ? activeWf.id : undefined,
+        client_ip: testClientIp.trim() || undefined,
+        protocol: testProtocol,
+      });
+      setTestResult(res);
+      if (res.trace.length > 0) {
+        onInspectTrace({ workflowId: res.workflow, domain: dom, hops: res.trace });
+      }
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '解析测试失败');
+    } finally {
+      setTestLoading(false);
+    }
   };
 
   const selectedNode = useMemo(
     () => activeWf?.nodes.find((n) => n.id === selectedNodeId) ?? null,
     [activeWf, selectedNodeId],
   );
+
+  const selectedFailoverState = useMemo(() => {
+    if (!selectedNode || selectedNode.config.type !== 'query') return null;
+    const key = `${activeWfId}:${selectedNode.id}`;
+    return (overview?.resources.failovers ?? []).find((f) => f.key === key) ?? null;
+  }, [overview, activeWfId, selectedNode]);
 
   const patchSelectedNode = (updater: (node: WorkflowNode) => WorkflowNode) => {
     if (!selectedNodeId) return;
@@ -1070,10 +1454,94 @@ export default function FlowPage({
     }));
   };
 
+  const addPresetSwitchCase = (preset: 'ad' | 'lan' | 'cn' | 'cloak' | 'rebind' | 'client') => {
+    if (!draft || !selectedNode || selectedNode.config.type !== 'switch') return;
+    const id = `case_${Date.now().toString(36).slice(-5)}`;
+    let nextCase: SwitchCase;
+    if (preset === 'ad') {
+      nextCase = {
+        id,
+        label: '广告拦截',
+        condition: {
+          logic: 'rule',
+          field: 'qname',
+          op: 'in_adblock',
+          value: draft.resources.adblocks[0]?.id ?? '',
+        },
+      };
+    } else if (preset === 'lan') {
+      nextCase = {
+        id,
+        label: '局域网域名',
+        condition: { logic: 'rule', field: 'qname_is_lan_tld', op: 'eq', value: true },
+      };
+    } else if (preset === 'cn') {
+      nextCase = {
+        id,
+        label: '国内域名分流',
+        condition: {
+          logic: 'rule',
+          field: 'qname',
+          op: 'in_dataset',
+          value: draft.resources.domain_sets[0]?.id ?? '',
+        },
+      };
+    } else if (preset === 'cloak') {
+      nextCase = {
+        id,
+        label: 'CNAME 广告伪装拦截',
+        condition: {
+          logic: 'rule',
+          field: 'resp_adblock_cloak',
+          op: 'in_adblock',
+          value: draft.resources.adblocks[0]?.id ?? '',
+        },
+      };
+    } else if (preset === 'rebind') {
+      nextCase = {
+        id,
+        label: '私网地址防重绑定',
+        condition: {
+          logic: 'rule',
+          field: 'resp_ip_class',
+          op: 'in',
+          value: ['private', 'loopback', 'link_local'],
+        },
+      };
+    } else {
+      nextCase = {
+        id,
+        label: '指定客户端分流',
+        condition: {
+          logic: 'rule',
+          field: 'client_ip',
+          op: 'in_cidr',
+          value: ['192.168.1.0/24'],
+        },
+      };
+    }
+    patchSelectedNode((n) =>
+      n.config.type === 'switch'
+        ? { ...n, config: { ...n.config, cases: [...n.config.cases, nextCase] } }
+        : n,
+    );
+  };
+
+  const moveSwitchCase = (idx: number, delta: -1 | 1) => {
+    patchSelectedNode((n) => {
+      if (n.config.type !== 'switch') return n;
+      const target = idx + delta;
+      if (target < 0 || target >= n.config.cases.length) return n;
+      const next = [...n.config.cases];
+      [next[idx], next[target]] = [next[target], next[idx]];
+      return { ...n, config: { ...n.config, cases: next } };
+    });
+  };
+
   const deleteSelectedNode = () => {
     if (!selectedNode) return;
     if (selectedNode.config.type === 'entry') {
-      message.warning('入口节点不可删除');
+      message.warning('请求入口节点不可删除');
       return;
     }
     updateActiveWorkflow((wf) => ({
@@ -1086,7 +1554,7 @@ export default function FlowPage({
     setSelectedNodeId(null);
   };
 
-  if (!draft) return <div className="section-card">加载编排数据中...</div>;
+  if (!draft) return <div className="section-card">加载流程编排中...</div>;
 
   return (
     <>
@@ -1110,13 +1578,13 @@ export default function FlowPage({
               }}
               options={draft.workflows.map((w) => ({
                 value: w.id,
-                label: `${w.name || w.id}${w.is_subflow ? ' [子流程]' : ''}`,
+                label: `${w.name || '未命名流程'}${w.is_subflow ? ' · 子流程' : ''}`,
               }))}
             />
             <Button
               size="small"
               className="rigel-btn"
-              icon={<Plus size={14} />}
+              icon={<Plus size={14} strokeWidth={1.75} />}
               onClick={() => setNewWfOpen(true)}
             >
               新建流程
@@ -1124,7 +1592,7 @@ export default function FlowPage({
             <Button
               size="small"
               className="rigel-btn"
-              icon={<LayoutGrid size={14} />}
+              icon={<LayoutGrid size={14} strokeWidth={1.75} />}
               onClick={() => updateActiveWorkflow(autoLayoutWorkflow)}
             >
               自动排版
@@ -1132,7 +1600,7 @@ export default function FlowPage({
             <Button
               size="small"
               className="rigel-btn"
-              icon={<Sparkles size={14} />}
+              icon={<Sparkles size={14} strokeWidth={1.75} />}
               onClick={() => applyPresetTemplate('simple')}
             >
               缓存转发模板
@@ -1140,7 +1608,7 @@ export default function FlowPage({
             <Button
               size="small"
               className="rigel-btn"
-              icon={<GitBranch size={14} />}
+              icon={<GitBranch size={14} strokeWidth={1.75} />}
               onClick={() => applyPresetTemplate('dual')}
             >
               主备容灾模板
@@ -1150,7 +1618,14 @@ export default function FlowPage({
           <Space wrap size={8}>
             <Button
               className="rigel-btn"
-              icon={<CheckCircle2 size={14} />}
+              icon={<Route size={14} strokeWidth={1.75} />}
+              onClick={() => setTestOpen(true)}
+            >
+              解析测试
+            </Button>
+            <Button
+              className="rigel-btn"
+              icon={<CheckCircle2 size={14} strokeWidth={1.75} />}
               loading={validating}
               onClick={handleValidate}
             >
@@ -1158,7 +1633,7 @@ export default function FlowPage({
             </Button>
             <Button
               className="rigel-btn rigel-btn-primary"
-              icon={<Save size={14} />}
+              icon={<Save size={14} strokeWidth={1.75} />}
               loading={saving}
               onClick={handleSave}
             >
@@ -1187,7 +1662,7 @@ export default function FlowPage({
                 className="filter-pill"
                 onClick={() => addNewNode(t)}
               >
-                <Plus size={12} />
+                <Plus size={12} strokeWidth={1.75} />
                 <span>{NODE_TYPE_META[t].label}</span>
               </button>
             ),
@@ -1208,7 +1683,7 @@ export default function FlowPage({
             }}
           >
             <span style={{ fontSize: 12.5, color: 'var(--accent)', fontWeight: 500 }}>
-              正在高亮诊断路径：{highlightTrace.domain}（经过 {highlightTrace.hops.length} 个节点）
+              正在高亮解析路径：{highlightTrace.domain}（经过 {highlightTrace.hops.length} 个节点）
             </span>
             <Button size="small" type="text" icon={<X size={14} />} onClick={onClearTrace}>
               清除高亮
@@ -1263,13 +1738,16 @@ export default function FlowPage({
         </ReactFlow>
       </div>
 
+      {/* Node Inspector Drawer */}
       <Drawer
         title={
           selectedNode
-            ? `${NODE_TYPE_META[selectedNode.config.type]?.label ?? selectedNode.config.type} · ${selectedNode.label || selectedNode.id}`
+            ? `${NODE_TYPE_META[selectedNode.config.type]?.label ?? selectedNode.config.type} · ${
+                selectedNode.label || NODE_TYPE_META[selectedNode.config.type]?.label
+              }`
             : '节点属性'
         }
-        width={480}
+        width={520}
         open={Boolean(selectedNode)}
         onClose={() => setSelectedNodeId(null)}
         extra={
@@ -1277,7 +1755,7 @@ export default function FlowPage({
             <Button
               size="small"
               className="rigel-btn rigel-btn-danger"
-              icon={<Trash2 size={13} />}
+              icon={<Trash2 size={13} strokeWidth={1.75} />}
               onClick={deleteSelectedNode}
             >
               删除节点
@@ -1288,22 +1766,18 @@ export default function FlowPage({
         {selectedNode && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div>
-              <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>节点显示名称</div>
+              <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>节点名称</div>
               <Input
                 value={selectedNode.label}
-                onChange={(e) =>
-                  patchSelectedNode((n) => ({ ...n, label: e.target.value }))
-                }
+                onChange={(e) => patchSelectedNode((n) => ({ ...n, label: e.target.value }))}
               />
             </div>
 
             {selectedNode.config.type === 'entry' && (
               <div>
-                <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>绑定查询日志库</div>
+                <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>关联查询日志</div>
                 <Select
                   style={{ width: '100%' }}
-                  allowClear
-                  placeholder="不记录查询日志"
                   value={selectedNode.config.log_store_id ?? undefined}
                   onChange={(v) =>
                     patchSelectedNode((n) => ({
@@ -1313,7 +1787,7 @@ export default function FlowPage({
                   }
                   options={draft.resources.log_stores.map((l) => ({
                     value: l.id,
-                    label: l.name || l.id,
+                    label: l.name || '本地查询日志',
                   }))}
                 />
               </div>
@@ -1321,7 +1795,7 @@ export default function FlowPage({
 
             {selectedNode.config.type === 'rate_limit' && (
               <div>
-                <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>绑定限速防护策略</div>
+                <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>速率限制策略</div>
                 <Select
                   style={{ width: '100%' }}
                   value={selectedNode.config.rate_limit_id || undefined}
@@ -1333,7 +1807,7 @@ export default function FlowPage({
                   }
                   options={draft.resources.rate_limits.map((r) => ({
                     value: r.id,
-                    label: `${r.name || r.id} (${r.mode === 'udp_rrl' ? 'UDP RRL' : '入口 QPS'})`,
+                    label: `${r.name || '速率限制'}（${r.mode === 'udp_rrl' ? 'UDP RRL' : '客户端 QPS'}）`,
                   }))}
                 />
               </div>
@@ -1341,7 +1815,7 @@ export default function FlowPage({
 
             {selectedNode.config.type === 'cache' && (
               <div>
-                <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>绑定缓存实例</div>
+                <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>DNS 缓存实例</div>
                 <Select
                   style={{ width: '100%' }}
                   value={selectedNode.config.cache_id || undefined}
@@ -1353,7 +1827,7 @@ export default function FlowPage({
                   }
                   options={draft.resources.caches.map((c) => ({
                     value: c.id,
-                    label: c.name || c.id,
+                    label: c.name || 'DNS 缓存',
                   }))}
                 />
               </div>
@@ -1361,7 +1835,7 @@ export default function FlowPage({
 
             {selectedNode.config.type === 'optimize' && (
               <div>
-                <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>绑定优选优化器</div>
+                <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>IP 优选器</div>
                 <Select
                   style={{ width: '100%' }}
                   value={selectedNode.config.optimizer_id || undefined}
@@ -1373,7 +1847,7 @@ export default function FlowPage({
                   }
                   options={draft.resources.optimizers.map((o) => ({
                     value: o.id,
-                    label: o.name || o.id,
+                    label: o.name || 'IP 优选器',
                   }))}
                 />
               </div>
@@ -1382,7 +1856,7 @@ export default function FlowPage({
             {selectedNode.config.type === 'query' && (
               <>
                 <div>
-                  <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>查询模式</div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>上游查询模式</div>
                   <Select
                     style={{ width: '100%' }}
                     value={selectedNode.config.strategy}
@@ -1394,14 +1868,14 @@ export default function FlowPage({
                       )
                     }
                     options={[
-                      { value: 'single', label: '单组查询 (single)' },
-                      { value: 'race_merge', label: '多组竞速合并 (race_merge)' },
-                      { value: 'weighted', label: '加权分发 (weighted)' },
+                      { value: 'single', label: '单组转发' },
+                      { value: 'race_merge', label: '多组竞速合并' },
+                      { value: 'weighted', label: '加权负载均衡' },
                     ]}
                   />
                 </div>
                 <div>
-                  <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>关联上游组</div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>主用上游组</div>
                   <Select
                     mode="multiple"
                     style={{ width: '100%' }}
@@ -1426,10 +1900,10 @@ export default function FlowPage({
                   />
                 </div>
                 <div>
-                  <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>路由标签</div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>自定义路由标记</div>
                   <Input
                     value={selectedNode.config.route_label ?? ''}
-                    placeholder="如 cn / global"
+                    placeholder="如 国内 / 海外"
                     onChange={(e) =>
                       patchSelectedNode((n) =>
                         n.config.type === 'query'
@@ -1439,10 +1913,12 @@ export default function FlowPage({
                     }
                   />
                 </div>
+
+                {/* Built-in Primary/Backup Health Check & Failover */}
                 <div
                   style={{
                     padding: 12,
-                    borderRadius: 10,
+                    borderRadius: 12,
                     background: 'var(--surface-subtle)',
                     border: '1px solid var(--line)',
                     display: 'flex',
@@ -1451,7 +1927,7 @@ export default function FlowPage({
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <span style={{ fontWeight: 550 }}>启用健康探测与故障切备</span>
+                    <span style={{ fontWeight: 550 }}>启用健康检查与故障转移</span>
                     <Switch
                       checked={Boolean(selectedNode.config.health?.enabled)}
                       onChange={(checked) =>
@@ -1478,67 +1954,163 @@ export default function FlowPage({
                   </div>
                   {selectedNode.config.health?.enabled && (
                     <>
-                      <Space style={{ width: '100%' }}>
-                        <div>
-                          <div style={{ fontSize: 11.5, color: 'var(--faint)' }}>失败阈值</div>
-                          <InputNumber
-                            min={1}
-                            value={selectedNode.config.health.failure_threshold}
-                            onChange={(v) =>
-                              patchSelectedNode((n) =>
-                                n.config.type === 'query' && n.config.health
-                                  ? {
-                                      ...n,
-                                      config: {
-                                        ...n.config,
-                                        health: { ...n.config.health, failure_threshold: v ?? 3 },
-                                      },
-                                    }
-                                  : n,
-                              )
-                            }
-                          />
-                        </div>
-                        <div>
-                          <div style={{ fontSize: 11.5, color: 'var(--faint)' }}>探测间隔 (秒)</div>
-                          <InputNumber
-                            min={5}
-                            value={selectedNode.config.health.probe_interval_secs}
-                            onChange={(v) =>
-                              patchSelectedNode((n) =>
-                                n.config.type === 'query' && n.config.health
-                                  ? {
-                                      ...n,
-                                      config: {
-                                        ...n.config,
-                                        health: { ...n.config.health, probe_interval_secs: v ?? 30 },
-                                      },
-                                    }
-                                  : n,
-                              )
-                            }
-                          />
-                        </div>
-                      </Space>
                       <div>
-                        <div style={{ fontSize: 11.5, color: 'var(--faint)' }}>探测域名</div>
-                        <Input
-                          value={selectedNode.config.health.probe_domain}
-                          onChange={(e) =>
+                        <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>
+                          备用上游组
+                        </div>
+                        <Select
+                          mode="multiple"
+                          style={{ width: '100%' }}
+                          placeholder="选择故障转移时接管的备用上游组"
+                          value={(selectedNode.config.backup_upstreams ?? []).map(
+                            (u) => u.upstream_id,
+                          )}
+                          onChange={(ids) =>
+                            patchSelectedNode((n) =>
+                              n.config.type === 'query'
+                                ? {
+                                    ...n,
+                                    config: {
+                                      ...n.config,
+                                      backup_upstreams: ids.map((id) => ({
+                                        upstream_id: id,
+                                        weight: 1,
+                                      })),
+                                    },
+                                  }
+                                : n,
+                            )
+                          }
+                          options={draft.resources.upstreams.map((u) => ({
+                            value: u.id,
+                            label: u.name || u.id,
+                          }))}
+                        />
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span style={{ fontSize: 12.5 }}>故障转移时跳过父级缓存</span>
+                        <Switch
+                          size="small"
+                          checked={selectedNode.config.skip_cache_on_failover ?? true}
+                          onChange={(v) =>
+                            patchSelectedNode((n) =>
+                              n.config.type === 'query'
+                                ? { ...n, config: { ...n.config, skip_cache_on_failover: v } }
+                                : n,
+                            )
+                          }
+                        />
+                      </div>
+                      <Space wrap>
+                        <InputNumber
+                          size="small"
+                          min={1}
+                          addonBefore="连续失败阈值"
+                          value={selectedNode.config.health.failure_threshold}
+                          onChange={(v) =>
                             patchSelectedNode((n) =>
                               n.config.type === 'query' && n.config.health
                                 ? {
                                     ...n,
                                     config: {
                                       ...n.config,
-                                      health: { ...n.config.health, probe_domain: e.target.value },
+                                      health: { ...n.config.health, failure_threshold: v ?? 3 },
                                     },
                                   }
                                 : n,
                             )
                           }
                         />
-                      </div>
+                        <InputNumber
+                          size="small"
+                          min={5}
+                          addonBefore="探测间隔"
+                          addonAfter="秒"
+                          value={selectedNode.config.health.probe_interval_secs}
+                          onChange={(v) =>
+                            patchSelectedNode((n) =>
+                              n.config.type === 'query' && n.config.health
+                                ? {
+                                    ...n,
+                                    config: {
+                                      ...n.config,
+                                      health: { ...n.config.health, probe_interval_secs: v ?? 30 },
+                                    },
+                                  }
+                                : n,
+                            )
+                          }
+                        />
+                      </Space>
+                      <Input
+                        size="small"
+                        addonBefore="探测域名"
+                        value={selectedNode.config.health.probe_domain}
+                        onChange={(e) =>
+                          patchSelectedNode((n) =>
+                            n.config.type === 'query' && n.config.health
+                              ? {
+                                  ...n,
+                                  config: {
+                                    ...n.config,
+                                    health: { ...n.config.health, probe_domain: e.target.value },
+                                  },
+                                }
+                              : n,
+                          )
+                        }
+                      />
+
+                      {selectedFailoverState && (
+                        <div
+                          style={{
+                            paddingTop: 8,
+                            borderTop: '1px solid var(--line)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+                            当前运行状态：
+                            <Tag color={selectedFailoverState.degraded ? 'orange' : 'green'}>
+                              {selectedFailoverState.degraded ? '已故障转移' : '主用正常'}
+                            </Tag>
+                          </div>
+                          <Space size={6}>
+                            {(
+                              [
+                                ['auto', '自动故障转移'],
+                                ['force_primary', '锁定主用'],
+                                ['force_secondary', '切换至备用'],
+                              ] as const
+                            ).map(([mode, label]) => (
+                              <Button
+                                key={mode}
+                                size="small"
+                                loading={switchingFailover}
+                                className={`rigel-btn ${
+                                  selectedFailoverState.mode === mode ? 'rigel-btn-primary' : ''
+                                }`}
+                                onClick={async () => {
+                                  setSwitchingFailover(true);
+                                  try {
+                                    await api.setFailoverMode(activeWfId, selectedNode.id, mode);
+                                    message.success(`已切换为「${label}」`);
+                                    await onRefresh();
+                                  } catch (err) {
+                                    message.error(err instanceof Error ? err.message : '切换失败');
+                                  } finally {
+                                    setSwitchingFailover(false);
+                                  }
+                                }}
+                              >
+                                {label}
+                              </Button>
+                            ))}
+                          </Space>
+                        </div>
+                      )}
                     </>
                   )}
                 </div>
@@ -1548,15 +2120,15 @@ export default function FlowPage({
             {selectedNode.config.type === 'switch' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontWeight: 550 }}>条件分支（自上而下优先匹配）</span>
+                  <span style={{ fontWeight: 550 }}>条件分支（自上而下依次匹配）</span>
                   <Button
                     size="small"
                     className="rigel-btn"
-                    icon={<Plus size={13} />}
+                    icon={<Plus size={13} strokeWidth={1.75} />}
                     onClick={() => {
                       const nextCase: SwitchCase = {
-                        id: `case_${Date.now().toString(36).slice(-4)}`,
-                        label: '新分支',
+                        id: `case_${Date.now().toString(36).slice(-5)}`,
+                        label: '新建分支',
                         condition: { logic: 'rule', field: 'qname', op: 'suffix', value: '' },
                       };
                       patchSelectedNode((n) =>
@@ -1570,7 +2142,30 @@ export default function FlowPage({
                   </Button>
                 </div>
 
-                {selectedNode.config.cases.map((c, idx) => (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                  {(
+                    [
+                      ['ad', '广告拦截'],
+                      ['lan', '局域网域名'],
+                      ['cn', '国内域名分流'],
+                      ['cloak', 'CNAME 伪装'],
+                      ['rebind', '防私网重绑定'],
+                      ['client', '指定客户端'],
+                    ] as const
+                  ).map(([k, lbl]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      className="filter-pill"
+                      style={{ height: 26, fontSize: 11.5, padding: '0 10px' }}
+                      onClick={() => addPresetSwitchCase(k)}
+                    >
+                      + {lbl}
+                    </button>
+                  ))}
+                </div>
+
+                {selectedNode.config.cases.map((c, idx, arr) => (
                   <div
                     key={c.id}
                     style={{
@@ -1594,9 +2189,22 @@ export default function FlowPage({
                           })
                         }
                       />
-                      <span className="mono" style={{ fontSize: 11, color: 'var(--faint)' }}>
-                        {c.id}
-                      </span>
+                      <Button
+                        size="small"
+                        type="text"
+                        disabled={idx === 0}
+                        icon={<ArrowUp size={13} strokeWidth={1.75} />}
+                        onClick={() => moveSwitchCase(idx, -1)}
+                        title="上移优先级"
+                      />
+                      <Button
+                        size="small"
+                        type="text"
+                        disabled={idx === arr.length - 1}
+                        icon={<ArrowDown size={13} strokeWidth={1.75} />}
+                        onClick={() => moveSwitchCase(idx, 1)}
+                        title="下移优先级"
+                      />
                       <Button
                         size="small"
                         type="text"
@@ -1639,37 +2247,37 @@ export default function FlowPage({
             {selectedNode.config.type === 'transform' && (
               <>
                 <Space>
-                  <div>
-                    <div style={{ fontSize: 12, color: 'var(--muted)' }}>最小 TTL (秒)</div>
-                    <InputNumber
-                      min={0}
-                      value={selectedNode.config.ttl_min ?? undefined}
-                      onChange={(v) =>
-                        patchSelectedNode((n) =>
-                          n.config.type === 'transform'
-                            ? { ...n, config: { ...n.config, ttl_min: v } }
-                            : n,
-                        )
-                      }
-                    />
-                  </div>
-                  <div>
-                    <div style={{ fontSize: 12, color: 'var(--muted)' }}>最大 TTL (秒)</div>
-                    <InputNumber
-                      min={0}
-                      value={selectedNode.config.ttl_max ?? undefined}
-                      onChange={(v) =>
-                        patchSelectedNode((n) =>
-                          n.config.type === 'transform'
-                            ? { ...n, config: { ...n.config, ttl_max: v } }
-                            : n,
-                        )
-                      }
-                    />
-                  </div>
+                  <InputNumber
+                    addonBefore="最小 TTL"
+                    addonAfter="秒"
+                    min={0}
+                    value={selectedNode.config.ttl_min ?? undefined}
+                    onChange={(v) =>
+                      patchSelectedNode((n) =>
+                        n.config.type === 'transform'
+                          ? { ...n, config: { ...n.config, ttl_min: v } }
+                          : n,
+                      )
+                    }
+                  />
+                  <InputNumber
+                    addonBefore="最大 TTL"
+                    addonAfter="秒"
+                    min={0}
+                    value={selectedNode.config.ttl_max ?? undefined}
+                    onChange={(v) =>
+                      patchSelectedNode((n) =>
+                        n.config.type === 'transform'
+                          ? { ...n, config: { ...n.config, ttl_max: v } }
+                          : n,
+                      )
+                    }
+                  />
                 </Space>
                 <div>
-                  <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>剥离 HTTPS/SVCB 参数</div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>
+                    移除 HTTPS/SVCB 参数
+                  </div>
                   <Select
                     mode="tags"
                     style={{ width: '100%' }}
@@ -1681,14 +2289,13 @@ export default function FlowPage({
                           : n,
                       )
                     }
-                    options={['ipv6hint', 'ipv4hint', 'ech', 'alpn'].map((s) => ({
-                      value: s,
-                      label: s,
-                    }))}
+                    options={SVCB_PARAM_OPTIONS.map((s) => ({ value: s, label: s }))}
                   />
                 </div>
                 <div>
-                  <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>写入动态域名学习集</div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>
+                    自动学习至域名集
+                  </div>
                   <Select
                     allowClear
                     style={{ width: '100%' }}
@@ -1706,7 +2313,7 @@ export default function FlowPage({
                   />
                 </div>
                 <div>
-                  <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>调用复用子流程</div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>调用子流程</div>
                   <Select
                     allowClear
                     style={{ width: '100%' }}
@@ -1724,7 +2331,7 @@ export default function FlowPage({
                   />
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span>禁止回填父级缓存（切备防污染）</span>
+                  <span>跳过父级缓存</span>
                   <Switch
                     checked={Boolean(selectedNode.config.skip_parent_cache)}
                     onChange={(v) =>
@@ -1737,7 +2344,7 @@ export default function FlowPage({
                   />
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span>清空当前响应内容</span>
+                  <span>丢弃已有响应（重新查询）</span>
                   <Switch
                     checked={Boolean(selectedNode.config.drop_resp)}
                     onChange={(v) =>
@@ -1755,24 +2362,22 @@ export default function FlowPage({
             {selectedNode.config.type === 'respond' && (
               <>
                 <div>
-                  <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>应答模式</div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>响应模式</div>
                   <Select
                     style={{ width: '100%' }}
                     value={selectedNode.config.mode}
                     onChange={(v) =>
                       patchSelectedNode((n) =>
-                        n.config.type === 'respond'
-                          ? { ...n, config: { ...n.config, mode: v } }
-                          : n,
+                        n.config.type === 'respond' ? { ...n, config: { ...n.config, mode: v } } : n,
                       )
                     }
                     options={[
                       { value: 'passthrough', label: '透传当前响应' },
                       { value: 'local_dns', label: '局域网本地解析' },
-                      { value: 'adblock_rewrite', label: '广告规则拦截 / 改写' },
+                      { value: 'adblock_rewrite', label: '广告规则拦截与改写' },
                       { value: 'reject', label: '指定状态码拒答' },
-                      { value: 'black_hole', label: '黑洞 IP 应答' },
-                      { value: 'static_rr', label: '静态记录应答' },
+                      { value: 'black_hole', label: '黑洞地址响应' },
+                      { value: 'static_rr', label: '静态记录响应' },
                       { value: 'drop', label: '静默丢弃' },
                     ]}
                   />
@@ -1798,7 +2403,7 @@ export default function FlowPage({
                 {selectedNode.config.mode === 'adblock_rewrite' && (
                   <Select
                     style={{ width: '100%' }}
-                    placeholder="选择广告规则资源"
+                    placeholder="选择广告过滤规则"
                     value={selectedNode.config.adblock_id ?? undefined}
                     onChange={(v) =>
                       patchSelectedNode((n) =>
@@ -1832,9 +2437,9 @@ export default function FlowPage({
                       }))}
                     />
                     <Select
-                      style={{ width: 150 }}
+                      style={{ width: 160 }}
                       allowClear
-                      placeholder="EDE 扩展码"
+                      placeholder="EDE 扩展错误码"
                       value={selectedNode.config.ede_code ?? undefined}
                       onChange={(v) =>
                         patchSelectedNode((n) =>
@@ -1844,10 +2449,10 @@ export default function FlowPage({
                         )
                       }
                       options={[
-                        { value: 'blocked', label: 'Blocked (15)' },
-                        { value: 'filtered', label: 'Filtered (17)' },
-                        { value: 'prohibited', label: 'Prohibited (18)' },
-                        { value: 'not_supported', label: 'NotSupported (21)' },
+                        { value: 'blocked', label: '已拦截 (EDE 15)' },
+                        { value: 'filtered', label: '已过滤 (EDE 17)' },
+                        { value: 'prohibited', label: '禁止访问 (EDE 18)' },
+                        { value: 'not_supported', label: '不支持 (EDE 21)' },
                       ]}
                     />
                   </Space>
@@ -1858,6 +2463,122 @@ export default function FlowPage({
         )}
       </Drawer>
 
+      {/* Integrated Resolve Test Drawer */}
+      <Drawer
+        title="DNS 解析测试与路径高亮"
+        width={460}
+        open={testOpen}
+        onClose={() => setTestOpen(false)}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <Input
+            addonBefore="域名"
+            value={testDomain}
+            onChange={(e) => setTestDomain(e.target.value)}
+            onPressEnter={runResolveTest}
+            placeholder="输入要测试的域名"
+          />
+          <Space style={{ width: '100%' }}>
+            <Select
+              style={{ width: 110 }}
+              value={testQtype}
+              onChange={setTestQtype}
+              options={QTYPE_OPTIONS.map((t) => ({ value: t, label: t }))}
+            />
+            <Select
+              style={{ width: 110 }}
+              value={testProtocol}
+              onChange={setTestProtocol}
+              options={PROTOCOL_OPTIONS}
+            />
+            <Input
+              style={{ flex: 1 }}
+              value={testClientIp}
+              onChange={(e) => setTestClientIp(e.target.value)}
+              placeholder="模拟客户端 IP"
+            />
+          </Space>
+          <Button
+            className="rigel-btn rigel-btn-primary"
+            icon={<Play size={14} strokeWidth={1.75} />}
+            loading={testLoading}
+            onClick={runResolveTest}
+          >
+            执行测试并在画布高亮
+          </Button>
+
+          {testResult && (
+            <div
+              style={{
+                padding: 14,
+                borderRadius: 12,
+                background: 'var(--surface-subtle)',
+                border: '1px solid var(--line)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+              }}
+            >
+              <Space wrap size={6}>
+                <Tag color={testResult.rcode === 'NOERROR' ? 'green' : 'orange'}>
+                  {testResult.rcode}
+                </Tag>
+                <Tag>{formatLatency(testResult.latency_ms)}</Tag>
+                {testResult.cache_hit && <Tag color="cyan">缓存命中</Tag>}
+                {testResult.blocked && <Tag color="red">已拦截</Tag>}
+                {testResult.device_name && <Tag color="blue">{testResult.device_name}</Tag>}
+                {testResult.ede_codes.map((c) => (
+                  <Tag key={c} color="gold">
+                    EDE {c}
+                  </Tag>
+                ))}
+              </Space>
+
+              {testResult.answers.length > 0 && (
+                <div className="mono" style={{ fontSize: 12 }}>
+                  {testResult.answers.map((a, idx) => (
+                    <div key={idx}>
+                      {a.name} {a.ttl} IN {a.type} {a.data}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {testResult.trace.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                  <div style={{ fontSize: 12, fontWeight: 550 }}>经过节点</div>
+                  {testResult.trace.map((hop, idx) => {
+                    const wf = draft.workflows.find((w) => w.id === hop.workflow);
+                    const nd = wf?.nodes.find((n) => n.id === hop.node_id);
+                    const nLabel = nd?.label || NODE_TYPE_META[hop.node_type]?.label || hop.node_type;
+                    return (
+                      <div
+                        key={idx}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          fontSize: 12,
+                          padding: '5px 8px',
+                          borderRadius: 8,
+                          background: 'var(--surface-card)',
+                          border: '1px solid var(--line)',
+                        }}
+                      >
+                        <span>{nLabel}</span>
+                        <span className="numeric" style={{ color: 'var(--faint)' }}>
+                          {formatLatency(hop.elapsed_us / 1000)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </Drawer>
+
+      {/* New Workflow Modal (auto-generates internal ID, user only enters Chinese name) */}
       <Modal
         title="新建工作流"
         open={newWfOpen}
@@ -1867,18 +2588,13 @@ export default function FlowPage({
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <Input
-            placeholder="工作流 ID（英文/数字/下划线，如 guest_lan）"
-            value={newWfId}
-            onChange={(e) => setNewWfId(e.target.value)}
-          />
-          <Input
-            placeholder="显示名称（如 访客网络分流）"
+            placeholder="输入流程名称，如 访客网络分流"
             value={newWfName}
             onChange={(e) => setNewWfName(e.target.value)}
           />
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <Switch checked={newWfSubflow} onChange={setNewWfSubflow} />
-            <span>作为可复用子流程（供改写节点调用）</span>
+            <span>设为子流程（供报文处理节点复用调用）</span>
           </div>
         </div>
       </Modal>

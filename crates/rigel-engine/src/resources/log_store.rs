@@ -13,7 +13,10 @@ use std::time::Duration;
 
 use chrono::Utc;
 use ipnet::IpNet;
-use rigel_core::{LogStoreConfig, QueryContext, ReloadStash, ServerStats, TraceHop};
+use rigel_core::{
+    LogStoreConfig, QueryContext, ReloadStash, RemoteLogTargetConfig, ServerStats, TimeSeriesPoint,
+    TraceHop,
+};
 use rigel_proto::{canonicalize_ip, extract_answer_ips, get_ede_codes};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
@@ -113,6 +116,7 @@ pub struct LogStoreResource {
     pub sqlite_path: Option<String>,
     pub retention_days: u32,
     pub restore_stats_on_start: bool,
+    remote_targets: Vec<RemoteLogTargetConfig>,
     remote_url: Option<String>,
     remote_token: Option<String>,
     remote_batch_size: usize,
@@ -122,8 +126,8 @@ pub struct LogStoreResource {
     seq: AtomicU64,
     ring: Arc<Mutex<VecDeque<Arc<QueryRecord>>>>,
     sse_tx: broadcast::Sender<Arc<QueryRecord>>,
-    export_tx: Mutex<Option<mpsc::Sender<Arc<QueryRecord>>>>,
-    worker_handle: Mutex<Option<JoinHandle<()>>>,
+    export_txs: Mutex<Vec<mpsc::Sender<Arc<QueryRecord>>>>,
+    worker_handles: Mutex<Vec<JoinHandle<()>>>,
     exported_total: Arc<AtomicU64>,
     dropped_total: Arc<AtomicU64>,
     export_errors: Arc<AtomicU64>,
@@ -144,13 +148,25 @@ impl LogStoreResource {
             }
         }
         let (sse_tx, _) = broadcast::channel(512);
+        let effective_sqlite = cfg
+            .sqlite_path
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                if cfg.storage.eq_ignore_ascii_case("memory") {
+                    None
+                } else {
+                    Some("data/queries.db".into())
+                }
+            });
         Self {
             id: cfg.id.clone(),
             storage: cfg.storage.trim().to_ascii_lowercase(),
             ring_size,
-            sqlite_path: cfg.sqlite_path.clone(),
+            sqlite_path: effective_sqlite,
             retention_days: cfg.retention_days.clamp(1, 3650),
             restore_stats_on_start: cfg.restore_stats_on_start,
+            remote_targets: cfg.remote_targets.clone(),
             remote_url: cfg.remote_url.clone(),
             remote_token: cfg.remote_token.clone(),
             remote_batch_size: cfg.remote_batch_size,
@@ -160,8 +176,8 @@ impl LogStoreResource {
             seq: AtomicU64::new(max_id),
             ring: Arc::new(Mutex::new(ring)),
             sse_tx,
-            export_tx: Mutex::new(None),
-            worker_handle: Mutex::new(None),
+            export_txs: Mutex::new(Vec::new()),
+            worker_handles: Mutex::new(Vec::new()),
             exported_total: Arc::new(AtomicU64::new(0)),
             dropped_total: Arc::new(AtomicU64::new(0)),
             export_errors: Arc::new(AtomicU64::new(0)),
@@ -228,11 +244,12 @@ impl LogStoreResource {
         }
         let _ = self.sse_tx.send(rec.clone());
 
-        if let Ok(g) = self.export_tx.lock()
-            && let Some(tx) = g.as_ref()
-            && tx.try_send(rec).is_err()
-        {
-            self.dropped_total.fetch_add(1, Ordering::Relaxed);
+        if let Ok(g) = self.export_txs.lock() {
+            for tx in g.iter() {
+                if tx.try_send(rec.clone()).is_err() {
+                    self.dropped_total.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 
@@ -242,7 +259,6 @@ impl LogStoreResource {
 
     pub async fn query_records(&self, filter: RecordQueryFilter) -> RecordQueryPage {
         if filter.source.eq_ignore_ascii_case("sqlite")
-            && self.storage == "sqlite"
             && let Some(path) = self.sqlite_path.clone().filter(|s| !s.trim().is_empty())
         {
             let res = tokio::task::spawn_blocking(move || query_sqlite_page(&path, &filter))
@@ -304,48 +320,59 @@ impl LogStoreResource {
 
     pub async fn start(&self, stats: Arc<ServerStats>) {
         self.running.store(true, Ordering::Release);
-        match self.storage.as_str() {
-            "remote" => {
-                if let Some(url) = self.remote_url.clone().filter(|s| !s.trim().is_empty()) {
-                    let (tx, rx) = mpsc::channel(4096);
-                    if let Ok(mut g) = self.export_tx.lock() {
-                        *g = Some(tx);
-                    }
-                    let h = self.spawn_remote_worker(rx, url);
-                    if let Ok(mut g) = self.worker_handle.lock() {
-                        *g = Some(h);
-                    }
-                }
+        let mut txs = Vec::new();
+        let mut handles = Vec::new();
+
+        // 1. Always start local SQLite WAL writer whenever sqlite_path is present.
+        if let Some(path) = self.sqlite_path.clone().filter(|s| !s.trim().is_empty()) {
+            if self.restore_stats_on_start {
+                let p = path.clone();
+                let st = stats.clone();
+                let _ = tokio::task::spawn_blocking(move || restore_sqlite_stats(&p, &st)).await;
             }
-            "sqlite" => {
-                if let Some(path) = self.sqlite_path.clone().filter(|s| !s.trim().is_empty()) {
-                    if self.restore_stats_on_start {
-                        let p = path.clone();
-                        let st = stats.clone();
-                        let _ = tokio::task::spawn_blocking(move || restore_sqlite_stats(&p, &st))
-                            .await;
-                    }
-                    let (tx, rx) = mpsc::channel(4096);
-                    if let Ok(mut g) = self.export_tx.lock() {
-                        *g = Some(tx);
-                    }
-                    let h = self.spawn_sqlite_worker(rx, path);
-                    if let Ok(mut g) = self.worker_handle.lock() {
-                        *g = Some(h);
-                    }
-                }
+            let (tx, rx) = mpsc::channel(4096);
+            txs.push(tx);
+            handles.push(self.spawn_sqlite_worker(rx, path));
+        }
+
+        // 2. Start all enabled multi-protocol remote targets in parallel (Syslog UDP/TCP/TLS, HTTP JSON, JSONL).
+        for target in &self.remote_targets {
+            if !target.enabled || target.endpoint.trim().is_empty() {
+                continue;
             }
-            _ => {}
+            let (tx, rx) = mpsc::channel(4096);
+            txs.push(tx);
+            handles.push(self.spawn_target_worker(rx, target.clone()));
+        }
+
+        // 3. Legacy single `remote_url` support.
+        if self.remote_targets.is_empty()
+            && let Some(url) = self.remote_url.clone().filter(|s| !s.trim().is_empty())
+        {
+            let (tx, rx) = mpsc::channel(4096);
+            txs.push(tx);
+            handles.push(self.spawn_remote_worker(rx, url));
+        }
+
+        if let Ok(mut g) = self.export_txs.lock() {
+            *g = txs;
+        }
+        if let Ok(mut g) = self.worker_handles.lock() {
+            *g = handles;
         }
     }
 
     pub async fn stop(&self) {
         self.running.store(false, Ordering::Release);
-        if let Ok(mut g) = self.export_tx.lock() {
-            *g = None;
+        if let Ok(mut g) = self.export_txs.lock() {
+            g.clear();
         }
-        let handle = self.worker_handle.lock().ok().and_then(|mut g| g.take());
-        if let Some(h) = handle {
+        let handles: Vec<JoinHandle<()>> = self
+            .worker_handles
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        for h in handles {
             let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
         }
     }
@@ -367,12 +394,190 @@ impl LogStoreResource {
         serde_json::json!({
             "id": self.id,
             "storage": self.storage,
+            "sqlite_path": self.sqlite_path,
             "ring_len": ring_len,
             "ring_size": self.ring_size,
-            "sqlite_enabled": self.storage == "sqlite" && self.sqlite_path.as_deref().is_some_and(|s| !s.is_empty()),
+            "sqlite_enabled": self.sqlite_path.as_deref().is_some_and(|s| !s.is_empty()),
+            "remote_targets_active": self.remote_targets.iter().filter(|t| t.enabled).count(),
             "exported_total": self.exported_total.load(Ordering::Relaxed),
             "dropped_total": self.dropped_total.load(Ordering::Relaxed),
             "export_errors": self.export_errors.load(Ordering::Relaxed),
+        })
+    }
+
+    fn spawn_target_worker(
+        &self,
+        mut rx: mpsc::Receiver<Arc<QueryRecord>>,
+        target: RemoteLogTargetConfig,
+    ) -> JoinHandle<()> {
+        let exported = self.exported_total.clone();
+        let dropped = self.dropped_total.clone();
+        let errors = self.export_errors.clone();
+        let running = self.running.clone();
+        let id = self.id.clone();
+
+        tokio::spawn(async move {
+            let kind = target.kind.trim().to_ascii_lowercase();
+            match kind.as_str() {
+                "syslog_udp" => {
+                    let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await else {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    };
+                    while let Some(rec) = rx.recv().await {
+                        let line = format_syslog_line(&rec, &target);
+                        if sock.send_to(line.as_bytes(), target.endpoint.trim()).await.is_ok() {
+                            exported.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                "syslog_tcp" => {
+                    use tokio::io::AsyncWriteExt;
+                    let mut stream: Option<tokio::net::TcpStream> = None;
+                    while let Some(rec) = rx.recv().await {
+                        if stream.is_none() {
+                            stream = tokio::time::timeout(
+                                Duration::from_secs(3),
+                                tokio::net::TcpStream::connect(target.endpoint.trim()),
+                            )
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok());
+                        }
+                        let Some(s) = stream.as_mut() else {
+                            errors.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        };
+                        let payload = frame_syslog_stream(&format_syslog_line(&rec, &target), target.octet_counting);
+                        if s.write_all(payload.as_bytes()).await.is_ok() {
+                            exported.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            errors.fetch_add(1, Ordering::Relaxed);
+                            stream = None;
+                        }
+                    }
+                }
+                "syslog_tls" => {
+                    use tokio::io::AsyncWriteExt;
+                    let mut root_store = rustls::RootCertStore::empty();
+                    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                    let tls_cfg = Arc::new(
+                        rustls::ClientConfig::builder()
+                            .with_root_certificates(root_store)
+                            .with_no_client_auth(),
+                    );
+                    let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+                    let endpoint = target.endpoint.trim().to_string();
+                    let host = endpoint
+                        .rsplit_once(':')
+                        .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']'))
+                        .unwrap_or(&endpoint)
+                        .to_string();
+                    let mut stream: Option<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> = None;
+                    while let Some(rec) = rx.recv().await {
+                        if stream.is_none()
+                            && let Ok(Ok(tcp)) = tokio::time::timeout(
+                                Duration::from_secs(3),
+                                tokio::net::TcpStream::connect(&endpoint),
+                            )
+                            .await
+                            && let Ok(server_name) =
+                                rustls::pki_types::ServerName::try_from(host.clone())
+                            && let Ok(Ok(tls)) = tokio::time::timeout(
+                                Duration::from_secs(3),
+                                connector.connect(server_name, tcp),
+                            )
+                            .await
+                        {
+                            stream = Some(tls);
+                        }
+                        let Some(s) = stream.as_mut() else {
+                            errors.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        };
+                        let payload = frame_syslog_stream(&format_syslog_line(&rec, &target), target.octet_counting);
+                        if s.write_all(payload.as_bytes()).await.is_ok() {
+                            exported.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            errors.fetch_add(1, Ordering::Relaxed);
+                            stream = None;
+                        }
+                    }
+                }
+                "jsonl_file" => {
+                    use tokio::io::AsyncWriteExt;
+                    let path = target.endpoint.trim().to_string();
+                    if let Some(parent) = Path::new(&path).parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        let _ = tokio::fs::create_dir_all(parent).await;
+                    }
+                    let Ok(mut file) = tokio::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                        .await
+                    else {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    };
+                    while let Some(rec) = rx.recv().await {
+                        if let Ok(mut line) = serde_json::to_string(&*rec) {
+                            line.push('\n');
+                            if file.write_all(line.as_bytes()).await.is_ok() {
+                                exported.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                errors.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    // http_json batched POST with optional Bearer token + custom headers
+                    let Ok(client) = reqwest::Client::builder()
+                        .connect_timeout(Duration::from_secs(3))
+                        .timeout(Duration::from_secs(5))
+                        .use_rustls_tls()
+                        .build()
+                    else {
+                        return;
+                    };
+                    let batch_size = target.batch_size.clamp(1, 2000);
+                    let flush_interval = Duration::from_millis(target.flush_ms.clamp(200, 60_000));
+                    let mut batch: Vec<Arc<QueryRecord>> = Vec::with_capacity(batch_size);
+                    let mut ticker = tokio::time::interval(flush_interval);
+                    loop {
+                        tokio::select! {
+                            maybe = rx.recv() => {
+                                match maybe {
+                                    Some(rec) => {
+                                        batch.push(rec);
+                                        if batch.len() >= batch_size {
+                                            flush_remote_with_headers(&client, &target.endpoint, target.token.as_deref(), &target.headers, &mut batch, 3, &exported, &dropped, &errors, &id).await;
+                                        }
+                                    }
+                                    None => {
+                                        if !batch.is_empty() {
+                                            flush_remote_with_headers(&client, &target.endpoint, target.token.as_deref(), &target.headers, &mut batch, 3, &exported, &dropped, &errors, &id).await;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            _ = ticker.tick() => {
+                                if !batch.is_empty() {
+                                    flush_remote_with_headers(&client, &target.endpoint, target.token.as_deref(), &target.headers, &mut batch, 3, &exported, &dropped, &errors, &id).await;
+                                }
+                                if !running.load(Ordering::Acquire) && rx.is_closed() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         })
     }
 
@@ -759,6 +964,137 @@ fn restore_sqlite_stats(path: &str, stats: &ServerStats) {
         top_domains,
         top_clients,
     );
+
+    // Restore 24h hourly time-series buckets for AdGuard-style overview trend charts.
+    let mut hourly = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT substr(ts, 1, 13) AS hr,
+                COUNT(*),
+                IFNULL(SUM(cache_hit), 0),
+                IFNULL(SUM(blocked), 0),
+                IFNULL(SUM(CASE WHEN rcode='SERVFAIL' THEN 1 ELSE 0 END), 0),
+                IFNULL(AVG(latency_ms), 0.0)
+         FROM query_logs
+         WHERE ts >= ?1
+         GROUP BY hr
+         ORDER BY hr ASC",
+    ) && let Ok(rows) = stmt.query_map([&since], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)? as u64,
+            r.get::<_, i64>(2)? as u64,
+            r.get::<_, i64>(3)? as u64,
+            r.get::<_, i64>(4)? as u64,
+            r.get::<_, f64>(5)?,
+        ))
+    }) {
+        for (hr, t, h, b, e, lat) in rows.flatten() {
+            let iso = format!("{hr}:00:00Z");
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&iso) {
+                hourly.push(TimeSeriesPoint {
+                    bucket_unix: dt.timestamp().max(0) as u64,
+                    total: t,
+                    cache_hits: h,
+                    blocked: b,
+                    errors: e,
+                    avg_latency_ms: (lat * 100.0).round() / 100.0,
+                });
+            }
+        }
+    }
+    stats.restore_timeseries_hourly(hourly);
+}
+
+fn format_syslog_line(rec: &QueryRecord, target: &RemoteLogTargetConfig) -> String {
+    let pri = (target.facility.min(23) as u16) * 8 + if rec.blocked { 5 } else { 6 };
+    let app = if target.app_name.trim().is_empty() {
+        "rigel"
+    } else {
+        target.app_name.trim()
+    };
+    let fmt = target.format.trim().to_ascii_lowercase();
+    let body = if fmt == "json" {
+        serde_json::to_string(rec).unwrap_or_default()
+    } else {
+        format!(
+            "client={} proto={} qname={} qtype={} rcode={} cache={} blocked={} latency_ms={:.2} upstream={}",
+            rec.client_ip,
+            rec.protocol,
+            rec.domain,
+            rec.qtype,
+            rec.rcode,
+            rec.cache_hit,
+            rec.blocked,
+            rec.latency_ms,
+            rec.upstream.as_deref().unwrap_or("-")
+        )
+    };
+    if fmt == "rfc3164" {
+        let ts = Utc::now().format("%b %e %H:%M:%S");
+        format!("<{pri}>{ts} rigel {app}: {body}")
+    } else {
+        format!("<{pri}>1 {} rigel {app} - dns - {body}", rec.timestamp)
+    }
+}
+
+fn frame_syslog_stream(line: &str, octet_counting: bool) -> String {
+    if octet_counting {
+        format!("{} {line}", line.len())
+    } else {
+        format!("{line}\n")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_remote_with_headers(
+    client: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+    headers: &HashMap<String, String>,
+    batch: &mut Vec<Arc<QueryRecord>>,
+    max_retries: u32,
+    exported: &AtomicU64,
+    dropped: &AtomicU64,
+    errors: &AtomicU64,
+    id: &str,
+) {
+    let payload: Vec<&QueryRecord> = batch.iter().map(|r| r.as_ref()).collect();
+    let mut backoff_ms = 300u64;
+    for attempt in 0..max_retries {
+        let mut req = client.post(url).json(&payload);
+        if let Some(tok) = token.filter(|s| !s.trim().is_empty()) {
+            req = req.bearer_auth(tok);
+        }
+        for (k, v) in headers {
+            if !k.trim().is_empty() {
+                req = req.header(k.trim(), v.trim());
+            }
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                exported.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                batch.clear();
+                return;
+            }
+            Ok(resp) => {
+                errors.fetch_add(1, Ordering::Relaxed);
+                let status = resp.status();
+                if status.is_client_error() && status.as_u16() != 429 {
+                    break;
+                }
+            }
+            Err(e) => {
+                errors.fetch_add(1, Ordering::Relaxed);
+                debug!(log_store = %id, attempt, error = %e, "remote log send failed");
+            }
+        }
+        if attempt + 1 < max_retries {
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            backoff_ms = (backoff_ms * 2).min(5000);
+        }
+    }
+    dropped.fetch_add(batch.len() as u64, Ordering::Relaxed);
+    batch.clear();
 }
 
 #[allow(clippy::too_many_arguments)]

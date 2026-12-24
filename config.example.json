@@ -221,12 +221,14 @@
     "log_stores": [
       {
         "id": "log_main",
-        "name": "实时查询日志",
-        "storage": "memory",
+        "name": "本地查询日志",
+        "storage": "sqlite",
+        "sqlite_path": "/var/lib/rigel/queries.db",
         "ring_size": 2000,
         "retention_days": 30,
         "restore_stats_on_start": true,
-        "enable_trace": true
+        "enable_trace": true,
+        "remote_targets": []
       }
     ]
   },

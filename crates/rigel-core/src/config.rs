@@ -104,10 +104,26 @@ impl Default for LogConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiTokenConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    /// SHA-256 hex digest of the raw Bearer token (raw secret is never stored).
+    pub token_hash: String,
+    /// "metrics_readonly" (allows `/api/metrics` and `/api/summary`) | "admin"
+    #[serde(default = "default_token_scope")]
+    pub scope: String,
+    #[serde(default)]
+    pub created_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiConfig {
     pub listen: String,
     #[serde(default)]
     pub auth: Option<ApiAuthConfig>,
+    #[serde(default)]
+    pub tokens: Vec<ApiTokenConfig>,
     #[serde(default)]
     pub webui_root: Option<String>,
     #[serde(default)]
@@ -117,7 +133,17 @@ pub struct ApiConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ApiAuthConfig {
-    Basic { username: String, password: String },
+    Password {
+        username: String,
+        /// Salted PBKDF2-HMAC-SHA256 hash (`pbkdf2_sha256$<iters>$<salt_b64>$<hash_b64>`).
+        password_hash: String,
+        #[serde(default = "default_session_ttl_secs")]
+        session_ttl_secs: u64,
+    },
+    Basic {
+        username: String,
+        password: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -488,11 +514,41 @@ pub struct RateLimitConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteLogTargetConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// "syslog_udp" | "syslog_tcp" | "syslog_tls" | "http_json" | "jsonl_file"
+    pub kind: String,
+    /// `host:port` for Syslog, HTTP URL for `http_json`, file path for `jsonl_file`.
+    pub endpoint: String,
+    /// "rfc5424" | "rfc3164" | "json"
+    #[serde(default = "default_syslog_format")]
+    pub format: String,
+    #[serde(default = "default_syslog_facility")]
+    pub facility: u8,
+    #[serde(default = "default_syslog_app_name")]
+    pub app_name: String,
+    #[serde(default)]
+    pub octet_counting: bool,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default = "default_batch_size")]
+    pub batch_size: usize,
+    #[serde(default = "default_flush_ms")]
+    pub flush_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogStoreConfig {
     pub id: String,
     #[serde(default)]
     pub name: String,
-    /// "memory" | "sqlite" | "remote"
+    /// Local storage mode ("sqlite" always-on by default, "memory" legacy fallback).
     #[serde(default = "default_storage")]
     pub storage: String,
     #[serde(default = "default_ring_size")]
@@ -503,6 +559,8 @@ pub struct LogStoreConfig {
     pub retention_days: u32,
     #[serde(default = "default_true")]
     pub restore_stats_on_start: bool,
+    #[serde(default)]
+    pub remote_targets: Vec<RemoteLogTargetConfig>,
     #[serde(default)]
     pub remote_url: Option<String>,
     #[serde(default)]
@@ -678,9 +736,15 @@ pub enum NodeConfig {
         cache_id: String,
     },
     Query {
-        /// Upstream groups to query.
+        /// Primary upstream groups to query.
         #[serde(default)]
         upstreams: Vec<WeightedUpstreamRef>,
+        /// Optional backup upstream groups used automatically when failover is active.
+        #[serde(default)]
+        backup_upstreams: Vec<WeightedUpstreamRef>,
+        /// Skip writing responses served by backup upstreams into parent cache nodes.
+        #[serde(default = "default_true")]
+        skip_cache_on_failover: bool,
         /// "single" | "race_merge" | "weighted"
         #[serde(default = "default_query_strategy")]
         strategy: String,
@@ -988,8 +1052,23 @@ fn default_rrl_slip() -> u32 {
 fn default_max_buckets() -> usize {
     16384
 }
+fn default_token_scope() -> String {
+    "metrics_readonly".into()
+}
+fn default_session_ttl_secs() -> u64 {
+    86400
+}
+fn default_syslog_format() -> String {
+    "rfc5424".into()
+}
+fn default_syslog_facility() -> u8 {
+    16
+}
+fn default_syslog_app_name() -> String {
+    "rigel".into()
+}
 fn default_storage() -> String {
-    "memory".into()
+    "sqlite".into()
 }
 fn default_ring_size() -> usize {
     2000

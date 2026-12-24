@@ -19,15 +19,37 @@ export interface LogConfig {
   level: string;
 }
 
-export interface ApiAuthConfig {
-  type: 'basic';
-  username: string;
-  password: string;
+export type ApiAuthConfig =
+  | { type: 'password'; username: string; password_hash: string; session_ttl_secs?: number }
+  | { type: 'basic'; username: string; password: string };
+
+export interface ApiTokenConfig {
+  id: string;
+  name: string;
+  token_hash: string;
+  scope: string;
+  created_at_unix: number;
+}
+
+export interface ApiTokenView {
+  id: string;
+  name: string;
+  scope: string;
+  created_at_unix: number;
+}
+
+export interface AuthStatusResponse {
+  setup_required: boolean;
+  authenticated: boolean;
+  username?: string | null;
+  auth_type: 'none' | 'password' | 'basic';
+  version: string;
 }
 
 export interface ApiConfig {
   listen: string;
   auth?: ApiAuthConfig | null;
+  tokens?: ApiTokenConfig[];
   webui_root?: string | null;
   cors_origins: string[];
 }
@@ -203,14 +225,31 @@ export interface RateLimitConfig {
   allowlist: string[];
 }
 
+export interface RemoteLogTargetConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  kind: 'syslog_udp' | 'syslog_tcp' | 'syslog_tls' | 'http_json' | 'jsonl_file' | string;
+  endpoint: string;
+  format: 'rfc5424' | 'rfc3164' | 'json' | string;
+  facility: number;
+  app_name: string;
+  octet_counting: boolean;
+  token?: string | null;
+  headers?: Record<string, string>;
+  batch_size?: number;
+  flush_ms?: number;
+}
+
 export interface LogStoreConfig {
   id: string;
   name: string;
-  storage: string; // 'memory' | 'sqlite' | 'remote'
+  storage: string;
   ring_size: number;
   sqlite_path?: string | null;
   retention_days: number;
   restore_stats_on_start: boolean;
+  remote_targets?: RemoteLogTargetConfig[];
   remote_url?: string | null;
   remote_token?: string | null;
   remote_batch_size?: number;
@@ -283,6 +322,8 @@ export type NodeConfig =
   | {
       type: 'query';
       upstreams: WeightedUpstreamRef[];
+      backup_upstreams?: WeightedUpstreamRef[];
+      skip_cache_on_failover?: boolean;
       strategy: string;
       aggregate_window_ms?: number;
       max_merge_ips?: number;
@@ -428,6 +469,20 @@ export interface TopItem {
   label?: string | null;
 }
 
+export interface TimeSeriesPoint {
+  bucket_unix: number;
+  total: number;
+  cache_hits: number;
+  blocked: number;
+  errors: number;
+  avg_latency_ms: number;
+}
+
+export interface TimeSeriesSnapshot {
+  minutely_60m: TimeSeriesPoint[];
+  hourly_24h: TimeSeriesPoint[];
+}
+
 export interface ServerStatsSnapshot {
   total_queries: number;
   inflight: number;
@@ -440,6 +495,7 @@ export interface ServerStatsSnapshot {
   rcode_counts: Record<string, number>;
   top_domains: TopItem[];
   top_clients: TopItem[];
+  timeseries?: TimeSeriesSnapshot;
 }
 
 export interface FailoverStatus {
@@ -654,6 +710,37 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  authStatus: () => requestJson<AuthStatusResponse>('/api/auth/status'),
+  authSetup: (username: string, password: string) =>
+    requestJson<{ ok: boolean; username: string }>('/api/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  authLogin: (username: string, password: string) =>
+    requestJson<{ ok: boolean; username: string }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  authLogout: () => requestJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  authChangePassword: (body: {
+    current_password: string;
+    new_username?: string;
+    new_password: string;
+  }) =>
+    requestJson<{ ok: boolean; username: string }>('/api/auth/password', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  authListTokens: () => requestJson<{ items: ApiTokenView[] }>('/api/auth/tokens'),
+  authCreateToken: (name: string, scope: 'metrics_readonly' | 'admin') =>
+    requestJson<ApiTokenView & { ok: boolean; token: string }>('/api/auth/tokens', {
+      method: 'POST',
+      body: JSON.stringify({ name, scope }),
+    }),
+  authDeleteToken: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/auth/tokens/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
   overview: () => requestJson<OverviewResponse>('/api/overview'),
   summary: () => requestJson<Record<string, unknown>>('/api/summary'),
   schema: () => requestJson<SchemaCatalog>('/api/schema'),

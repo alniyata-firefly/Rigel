@@ -1,5 +1,7 @@
 //! Control-plane HTTP/JSON/SSE API & embedded WebUI server for Rigel 0.1.0.
 
+mod auth;
+
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
@@ -8,17 +10,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query as AxumQuery, Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use futures::stream;
 use rigel_core::{
-    ApiAuthConfig, IngressMeta, LogBuffer, Protocol, QueryContext, Result, RigelError,
-    RuntimeManager, build_schema_catalog,
+    ApiAuthConfig, ApiConfig, ApiTokenConfig, IngressMeta, LogBuffer, Protocol, QueryContext,
+    Result, RigelConfig, RigelError, RuntimeManager, build_schema_catalog,
 };
 use rigel_engine::{ClassifierOverrides, RecordQueryFilter, RigelEngine};
 use rigel_net::ListenerHost;
@@ -28,13 +30,17 @@ use rigel_proto::{
 };
 use rust_embed::RustEmbed;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing::{info, warn};
+
+use crate::auth::{
+    AuthManager, ct_eq_str, extract_session_cookie, format_clear_session_cookie,
+    format_session_cookie, generate_random_hex, hash_password_pbkdf2, sha256_hex, unix_now,
+    verify_password_pbkdf2,
+};
 
 const MAX_API_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WEBUI_DISK_ASSET_BYTES: u64 = 16 * 1024 * 1024;
@@ -53,6 +59,7 @@ pub struct ApiState {
     pub manager: Arc<RuntimeManager>,
     pub listeners: Arc<ListenerHost>,
     pub log_buffer: Arc<LogBuffer>,
+    pub auth: AuthManager,
     sys: Arc<Mutex<System>>,
     sys_cache: Mutex<CachedSysMetrics>,
     pid: Pid,
@@ -78,6 +85,7 @@ impl ApiState {
             manager,
             listeners,
             log_buffer,
+            auth: AuthManager::new(),
             sys: Arc::new(Mutex::new(sys)),
             sys_cache: Mutex::new(CachedSysMetrics {
                 updated_at: Instant::now(),
@@ -138,6 +146,13 @@ fn engine_ref(rt: &rigel_core::Runtime) -> Option<&RigelEngine> {
 pub fn build_router(state: Arc<ApiState>) -> Router {
     let api_routes = Router::new()
         .route("/healthz", get(healthz))
+        .route("/auth/status", get(auth_status))
+        .route("/auth/setup", post(auth_setup))
+        .route("/auth/login", post(auth_login))
+        .route("/auth/logout", post(auth_logout))
+        .route("/auth/password", post(auth_change_password))
+        .route("/auth/tokens", get(auth_list_tokens).post(auth_create_token))
+        .route("/auth/tokens/{id}", delete(auth_delete_token))
         .route("/overview", get(overview))
         .route("/summary", get(summary))
         .route("/schema", get(schema_catalog))
@@ -266,10 +281,49 @@ async fn no_store_middleware(req: Request, next: Next) -> Response {
     resp
 }
 
-fn ct_eq_str(a: &str, b: &str) -> bool {
-    let da = Sha256::digest(a.as_bytes());
-    let db = Sha256::digest(b.as_bytes());
-    bool::from(da.as_slice().ct_eq(db.as_slice()))
+fn verify_credentials(auth_cfg: &ApiAuthConfig, username: &str, password: &str) -> bool {
+    match auth_cfg {
+        ApiAuthConfig::Password {
+            username: u,
+            password_hash,
+            ..
+        } => ct_eq_str(username, u) && verify_password_pbkdf2(password, password_hash),
+        ApiAuthConfig::Basic {
+            username: u,
+            password: p,
+        } => {
+            !u.trim().is_empty()
+                && !p.is_empty()
+                && ct_eq_str(username, u)
+                && ct_eq_str(password, p)
+        }
+    }
+}
+
+fn auth_session_ttl(auth_cfg: &ApiAuthConfig) -> u64 {
+    match auth_cfg {
+        ApiAuthConfig::Password {
+            session_ttl_secs, ..
+        } => *session_ttl_secs,
+        ApiAuthConfig::Basic { .. } => 86400,
+    }
+}
+
+fn is_https_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|p| p.eq_ignore_ascii_case("https"))
+}
+
+fn throttle_key(headers: &HeaderMap) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "direct".into())
 }
 
 async fn auth_middleware(
@@ -277,25 +331,67 @@ async fn auth_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    if req.uri().path() == "/healthz" {
+    let path = req.uri().path();
+    if matches!(
+        path,
+        "/healthz" | "/auth/status" | "/auth/setup" | "/auth/login" | "/auth/logout"
+    ) {
         return next.run(req).await;
     }
-    let rt = state.manager.current();
-    let Some(ApiAuthConfig::Basic { username, password }) =
-        rt.config.api.as_ref().and_then(|a| a.auth.as_ref())
-    else {
-        return next.run(req).await;
-    };
 
-    if username.trim().is_empty() || password.is_empty() {
+    let rt = state.manager.current();
+    let api_cfg = rt.config.api.as_ref();
+    let Some(auth_cfg) = api_cfg.and_then(|a| a.auth.as_ref()) else {
         return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Invalid server auth configuration",
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": "需要完成初始管理员账户配置",
+                "setup_required": true,
+            })),
         )
             .into_response();
+    };
+
+    // 1. Check HttpOnly session cookie (full admin).
+    if let Some(cookie_tok) = extract_session_cookie(req.headers())
+        && state.auth.validate_session(&cookie_tok).is_some()
+    {
+        return next.run(req).await;
     }
 
-    let authorized = req
+    // 2. Check Authorization: Bearer <token> against configured SHA-256 token hashes.
+    if let Some(raw_bearer) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let digest = sha256_hex(raw_bearer);
+        if let Some(tok_cfg) = api_cfg
+            .map(|a| a.tokens.as_slice())
+            .unwrap_or(&[])
+            .iter()
+            .find(|t| ct_eq_str(&t.token_hash, &digest))
+        {
+            if tok_cfg.scope == "admin" {
+                return next.run(req).await;
+            }
+            if tok_cfg.scope == "metrics_readonly" {
+                if req.method() == Method::GET && matches!(path, "/metrics" | "/summary") {
+                    return next.run(req).await;
+                }
+                return json_err(
+                    StatusCode::FORBIDDEN,
+                    "该只读监控令牌仅允许访问 /api/metrics 与 /api/summary",
+                );
+            }
+        }
+    }
+
+    // 3. Check Authorization: Basic <b64> (for CLI/scripts/Prometheus compatibility).
+    let basic_ok = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -304,19 +400,370 @@ async fn auth_middleware(
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|pair| {
             let (u, p) = pair.split_once(':')?;
-            Some(ct_eq_str(u, username) & ct_eq_str(p, password))
+            Some(verify_credentials(auth_cfg, u, p))
         })
         .unwrap_or(false);
 
-    if !authorized {
-        let mut resp = (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
-        resp.headers_mut().insert(
-            header::WWW_AUTHENTICATE,
-            HeaderValue::from_static("Basic realm=\"Rigel\""),
-        );
-        return resp;
+    if basic_ok {
+        return next.run(req).await;
     }
-    next.run(req).await
+
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({
+            "error": "请先登录",
+            "setup_required": false,
+        })),
+    )
+        .into_response()
+}
+
+async fn persist_config_mutation(
+    state: &ApiState,
+    mutator: impl FnOnce(&mut RigelConfig) -> std::result::Result<(), (StatusCode, String)>,
+) -> std::result::Result<(), (StatusCode, String)> {
+    let _reload_guard = state.manager.lock_reload().await;
+    let mut cfg = state.manager.current().config.clone();
+    mutator(&mut cfg)?;
+    let raw = serde_json::to_string_pretty(&cfg)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let prepared_rt = state
+        .manager
+        .prepare_reload_locked(raw.clone())
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let path = state.manager.config_path();
+    if let Err(e) = write_config_safe(path, &raw) {
+        state
+            .manager
+            .abort_reload_locked(prepared_rt, &e.to_string())
+            .await;
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("写入配置文件失败: {e}"),
+        ));
+    }
+    let _ = state.manager.commit_reload_locked(prepared_rt).await;
+    Ok(())
+}
+
+async fn auth_status(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Json<serde_json::Value> {
+    let rt = state.manager.current();
+    let auth_cfg = rt.config.api.as_ref().and_then(|a| a.auth.as_ref());
+    let setup_required = auth_cfg.is_none();
+    let auth_type = match auth_cfg {
+        None => "none",
+        Some(ApiAuthConfig::Password { .. }) => "password",
+        Some(ApiAuthConfig::Basic { .. }) => "basic",
+    };
+    let username = if setup_required {
+        None
+    } else {
+        extract_session_cookie(&headers).and_then(|tok| state.auth.validate_session(&tok))
+    };
+    Json(serde_json::json!({
+        "setup_required": setup_required,
+        "authenticated": username.is_some(),
+        "username": username,
+        "auth_type": auth_type,
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+#[derive(Deserialize)]
+struct AuthCredentialsBody {
+    username: String,
+    password: String,
+}
+
+async fn auth_setup(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Json(body): Json<AuthCredentialsBody>,
+) -> Response {
+    let username = body.username.trim().to_string();
+    if username.is_empty() || username.len() > 64 {
+        return json_err(StatusCode::BAD_REQUEST, "用户名长度需在 1 至 64 个字符之间");
+    }
+    if body.password.len() < 6 {
+        return json_err(StatusCode::BAD_REQUEST, "密码长度至少需要 6 位");
+    }
+    let hash = match hash_password_pbkdf2(&body.password) {
+        Ok(h) => h,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let res = persist_config_mutation(&state, |cfg| {
+        if cfg.api.as_ref().and_then(|a| a.auth.as_ref()).is_some() {
+            return Err((StatusCode::CONFLICT, "管理员账户已完成初始化，请直接登录".into()));
+        }
+        let api = cfg.api.get_or_insert_with(|| ApiConfig {
+            listen: "127.0.0.1:9090".into(),
+            auth: None,
+            tokens: Vec::new(),
+            webui_root: None,
+            cors_origins: Vec::new(),
+        });
+        api.auth = Some(ApiAuthConfig::Password {
+            username: username.clone(),
+            password_hash: hash,
+            session_ttl_secs: 86400,
+        });
+        Ok(())
+    })
+    .await;
+
+    if let Err((status, msg)) = res {
+        return json_err(status, msg);
+    }
+
+    let token = match state.auth.create_session(&username, 86400) {
+        Ok(t) => t,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let mut resp = Json(serde_json::json!({
+        "ok": true,
+        "username": username,
+    }))
+    .into_response();
+    if let Ok(cookie) = HeaderValue::from_str(&format_session_cookie(
+        &token,
+        86400,
+        is_https_request(&headers),
+    )) {
+        resp.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    resp
+}
+
+async fn auth_login(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Json(body): Json<AuthCredentialsBody>,
+) -> Response {
+    let key = throttle_key(&headers);
+    if state.auth.is_throttled(&key) {
+        return json_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "登录失败次数过多，请 5 分钟后再试",
+        );
+    }
+
+    let rt = state.manager.current();
+    let Some(auth_cfg) = rt.config.api.as_ref().and_then(|a| a.auth.as_ref()) else {
+        return json_err(StatusCode::PRECONDITION_REQUIRED, "请先完成初始管理员配置");
+    };
+
+    let username = body.username.trim();
+    if !verify_credentials(auth_cfg, username, &body.password) {
+        state.auth.record_login_failure(&key);
+        return json_err(StatusCode::UNAUTHORIZED, "用户名或密码错误");
+    }
+
+    state.auth.clear_login_failures(&key);
+    let ttl = auth_session_ttl(auth_cfg);
+    let token = match state.auth.create_session(username, ttl) {
+        Ok(t) => t,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let mut resp = Json(serde_json::json!({
+        "ok": true,
+        "username": username,
+    }))
+    .into_response();
+    if let Ok(cookie) = HeaderValue::from_str(&format_session_cookie(
+        &token,
+        ttl,
+        is_https_request(&headers),
+    )) {
+        resp.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    resp
+}
+
+async fn auth_logout(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Response {
+    if let Some(tok) = extract_session_cookie(&headers) {
+        state.auth.remove_session(&tok);
+    }
+    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
+    if let Ok(cookie) = HeaderValue::from_str(&format_clear_session_cookie()) {
+        resp.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    resp
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordBody {
+    current_password: String,
+    #[serde(default)]
+    new_username: Option<String>,
+    new_password: String,
+}
+
+async fn auth_change_password(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Json(body): Json<ChangePasswordBody>,
+) -> Response {
+    if body.new_password.len() < 6 {
+        return json_err(StatusCode::BAD_REQUEST, "新密码长度至少需要 6 位");
+    }
+    let rt = state.manager.current();
+    let Some(auth_cfg) = rt.config.api.as_ref().and_then(|a| a.auth.as_ref()) else {
+        return json_err(StatusCode::BAD_REQUEST, "尚未初始化认证配置");
+    };
+    let cur_user = match auth_cfg {
+        ApiAuthConfig::Password { username, .. } | ApiAuthConfig::Basic { username, .. } => {
+            username.clone()
+        }
+    };
+    if !verify_credentials(auth_cfg, &cur_user, &body.current_password) {
+        return json_err(StatusCode::UNAUTHORIZED, "当前密码不正确");
+    }
+    let target_user = body
+        .new_username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cur_user)
+        .to_string();
+    let new_hash = match hash_password_pbkdf2(&body.new_password) {
+        Ok(h) => h,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let ttl = auth_session_ttl(auth_cfg);
+
+    if let Err((status, msg)) = persist_config_mutation(&state, |cfg| {
+        if let Some(api) = cfg.api.as_mut() {
+            api.auth = Some(ApiAuthConfig::Password {
+                username: target_user.clone(),
+                password_hash: new_hash,
+                session_ttl_secs: ttl,
+            });
+        }
+        Ok(())
+    })
+    .await
+    {
+        return json_err(status, msg);
+    }
+
+    let keep = extract_session_cookie(&headers);
+    state.auth.invalidate_all_except(keep.as_deref());
+    Json(serde_json::json!({ "ok": true, "username": target_user })).into_response()
+}
+
+async fn auth_list_tokens(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
+    let rt = state.manager.current();
+    let items: Vec<serde_json::Value> = rt
+        .config
+        .api
+        .as_ref()
+        .map(|a| a.tokens.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "id": t.id,
+                "name": t.name,
+                "scope": t.scope,
+                "created_at_unix": t.created_at_unix,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "items": items }))
+}
+
+#[derive(Deserialize)]
+struct CreateTokenBody {
+    name: String,
+    #[serde(default = "default_readonly_scope")]
+    scope: String,
+}
+fn default_readonly_scope() -> String {
+    "metrics_readonly".into()
+}
+
+async fn auth_create_token(
+    State(state): State<Arc<ApiState>>,
+    Json(body): Json<CreateTokenBody>,
+) -> Response {
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "令牌名称不能为空");
+    }
+    let scope = match body.scope.trim() {
+        "metrics_readonly" => "metrics_readonly".to_string(),
+        "admin" => "admin".to_string(),
+        other => return json_err(StatusCode::BAD_REQUEST, format!("不支持的权限范围 '{other}'")),
+    };
+    let secret = match generate_random_hex(24) {
+        Ok(h) => format!("rgl_{h}"),
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let id = match generate_random_hex(6) {
+        Ok(h) => format!("tok_{h}"),
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let created = unix_now();
+    let entry = ApiTokenConfig {
+        id: id.clone(),
+        name: name.clone(),
+        token_hash: sha256_hex(&secret),
+        scope: scope.clone(),
+        created_at_unix: created,
+    };
+
+    if let Err((status, msg)) = persist_config_mutation(&state, |cfg| {
+        let api = cfg.api.get_or_insert_with(|| ApiConfig {
+            listen: "127.0.0.1:9090".into(),
+            auth: None,
+            tokens: Vec::new(),
+            webui_root: None,
+            cors_origins: Vec::new(),
+        });
+        api.tokens.push(entry);
+        Ok(())
+    })
+    .await
+    {
+        return json_err(status, msg);
+    }
+
+    Json(serde_json::json!({
+        "ok": true,
+        "id": id,
+        "name": name,
+        "scope": scope,
+        "created_at_unix": created,
+        "token": secret,
+    }))
+    .into_response()
+}
+
+async fn auth_delete_token(
+    State(state): State<Arc<ApiState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err((status, msg)) = persist_config_mutation(&state, |cfg| {
+        if let Some(api) = cfg.api.as_mut() {
+            let before = api.tokens.len();
+            api.tokens.retain(|t| t.id != id);
+            if api.tokens.len() == before {
+                return Err((StatusCode::NOT_FOUND, "令牌不存在".into()));
+            }
+        }
+        Ok(())
+    })
+    .await
+    {
+        return json_err(status, msg);
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {

@@ -3,9 +3,9 @@ import { App as AntApp, Button, ConfigProvider, message, theme as antTheme } fro
 import zhCN from 'antd/locale/zh_CN';
 import {
   AlertTriangle,
-  Compass,
   Database,
   LayoutDashboard,
+  LogOut,
   Monitor,
   Moon,
   RefreshCw,
@@ -16,12 +16,15 @@ import {
 } from 'lucide-react';
 import { ApiError, api } from './lib/api';
 import type {
+  AuthStatusResponse,
   ConfigResponse,
   OverviewResponse,
   RigelConfig,
   SchemaCatalog,
   TraceHop,
 } from './lib/api';
+import RigelLogo from './components/RigelLogo';
+import AuthGate from './components/AuthGate';
 import OverviewPage from './pages/OverviewPage';
 import FlowPage from './pages/FlowPage';
 import ResourcesPage from './pages/ResourcesPage';
@@ -61,12 +64,12 @@ export default function App() {
   const [systemDark, setSystemDark] = useState(
     () => window.matchMedia('(prefers-color-scheme: dark)').matches,
   );
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [schema, setSchema] = useState<SchemaCatalog | null>(null);
   const [configRes, setConfigRes] = useState<ConfigResponse | null>(null);
   const [loading, setLoading] = useState(false);
-  const [updatedText, setUpdatedText] = useState('');
-  const [connError, setConnError] = useState<{ auth: boolean; message: string } | null>(null);
+  const [offlineMsg, setOfflineMsg] = useState<string | null>(null);
   const [highlightTrace, setHighlightTrace] = useState<HighlightTraceState | null>(null);
 
   const dark = themePref === 'dark' || (themePref === 'system' && systemDark);
@@ -90,6 +93,18 @@ export default function App() {
     }
   }, [dark, themePref]);
 
+  const checkAuth = useCallback(async () => {
+    try {
+      const st = await api.authStatus();
+      setAuthStatus(st);
+      setOfflineMsg(null);
+      return st;
+    } catch (err) {
+      setOfflineMsg(`无法连接管理接口：${err instanceof Error ? err.message : '网络异常'}`);
+      return null;
+    }
+  }, []);
+
   const refreshAll = useCallback(async () => {
     setLoading(true);
     try {
@@ -97,26 +112,26 @@ export default function App() {
       setOverview(ov);
       setSchema(sc);
       setConfigRes(cfg);
-      setConnError(null);
-      setUpdatedText(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
+      setOfflineMsg(null);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
-        setConnError({
-          auth: true,
-          message: '管理接口认证失败 (HTTP 401)，请刷新页面重新验证凭据',
-        });
+        await checkAuth();
       } else {
-        setConnError({
-          auth: false,
-          message: `无法连接 Rigel 管理接口：${err instanceof Error ? err.message : '网络异常'}`,
-        });
+        setOfflineMsg(`无法连接管理接口：${err instanceof Error ? err.message : '网络异常'}`);
       }
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [checkAuth]);
 
   useEffect(() => {
+    checkAuth();
+  }, [checkAuth]);
+
+  const isAuthed = Boolean(authStatus && !authStatus.setup_required && authStatus.authenticated);
+
+  useEffect(() => {
+    if (!isAuthed) return;
     refreshAll();
     const timer = window.setInterval(() => {
       if (!document.hidden) {
@@ -124,26 +139,19 @@ export default function App() {
           .overview()
           .then((ov) => {
             setOverview(ov);
-            setConnError(null);
-            setUpdatedText(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
+            setOfflineMsg(null);
           })
           .catch((err) => {
             if (err instanceof ApiError && err.status === 401) {
-              setConnError({
-                auth: true,
-                message: '管理接口认证失效 (HTTP 401)，请重新认证',
-              });
+              checkAuth();
             } else {
-              setConnError({
-                auth: false,
-                message: `后端连接异常：${err instanceof Error ? err.message : '服务不可达'}`,
-              });
+              setOfflineMsg(`无法连接管理接口：${err instanceof Error ? err.message : '服务不可达'}`);
             }
           });
       }
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [refreshAll]);
+  }, [isAuthed, refreshAll, checkAuth]);
 
   const saveConfig = useCallback(
     async (nextConfig: RigelConfig, reload = true): Promise<boolean> => {
@@ -160,12 +168,22 @@ export default function App() {
     [refreshAll],
   );
 
+  const handleLogout = async () => {
+    try {
+      await api.authLogout();
+    } catch {
+      /* ignore */
+    }
+    setOverview(null);
+    setConfigRes(null);
+    await checkAuth();
+  };
+
   const openTraceInFlow = useCallback((trace: HighlightTraceState) => {
     setHighlightTrace(trace);
     setNav('flow');
   }, []);
 
-  const anyDegraded = (overview?.resources.failovers ?? []).some((f) => f.degraded);
   const activeNav = NAV_ITEMS.find((n) => n.key === nav) ?? NAV_ITEMS[0];
 
   const totalResources = configRes
@@ -196,171 +214,233 @@ export default function App() {
       }}
     >
       <AntApp>
-        <div className="app-shell">
-          <aside className="sidebar glass-surface">
-            <div className="brand">
-              <span className="brand-symbol">
-                <Compass size={19} />
-              </span>
-              <span>Rigel</span>
-            </div>
+        {!authStatus ? (
+          <div
+            style={{
+              minHeight: '100vh',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              color: 'var(--muted)',
+              fontSize: 13.5,
+            }}
+          >
+            {offlineMsg ? (
+              <div className="section-card" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                <span>{offlineMsg}</span>
+                <Button size="small" className="rigel-btn" onClick={checkAuth}>
+                  重试
+                </Button>
+              </div>
+            ) : (
+              '正在连接 Rigel...'
+            )}
+          </div>
+        ) : !isAuthed ? (
+          <AuthGate
+            setupRequired={authStatus.setup_required}
+            version={authStatus.version}
+            themePref={themePref}
+            onChangeTheme={setThemePref}
+            onAuthenticated={(username) =>
+              setAuthStatus({
+                setup_required: false,
+                authenticated: true,
+                username,
+                auth_type: 'password',
+                version: authStatus.version,
+              })
+            }
+          />
+        ) : (
+          <div className="app-shell">
+            <aside className="sidebar glass-surface">
+              <div className="brand">
+                <span className="brand-symbol">
+                  <RigelLogo size={22} />
+                </span>
+                <span>Rigel</span>
+              </div>
 
-            <nav className="side-navigation">
-              {NAV_ITEMS.map((item) => {
-                const Icon = item.icon;
-                return (
-                  <button
-                    key={item.key}
-                    type="button"
-                    className={`nav-item ${nav === item.key ? 'nav-active' : ''}`}
-                    onClick={() => setNav(item.key)}
-                  >
-                    <Icon size={17} />
-                    <span>{item.label}</span>
-                    {item.key === 'flow' && (
-                      <span className="nav-badge numeric">
-                        {configRes?.config.workflows.length ?? 0}
-                      </span>
-                    )}
-                    {item.key === 'resources' && (
-                      <span className="nav-badge numeric">{totalResources}</span>
-                    )}
-                  </button>
-                );
-              })}
-            </nav>
+              <nav className="side-navigation">
+                {NAV_ITEMS.map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      className={`nav-item ${nav === item.key ? 'nav-active' : ''}`}
+                      onClick={() => setNav(item.key)}
+                    >
+                      <Icon size={17} strokeWidth={1.75} />
+                      <span>{item.label}</span>
+                      {item.key === 'flow' && (
+                        <span className="nav-badge numeric">
+                          {configRes?.config.workflows.length ?? 0}
+                        </span>
+                      )}
+                      {item.key === 'resources' && (
+                        <span className="nav-badge numeric">{totalResources}</span>
+                      )}
+                    </button>
+                  );
+                })}
+              </nav>
 
-            <div className="sidebar-bottom">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5 }}>
-                <span className={`status-dot ${anyDegraded ? 'degraded' : ''}`} />
-                <span
+              <div className="sidebar-bottom">
+                <div
                   style={{
-                    color: anyDegraded ? 'var(--warning)' : 'var(--success)',
-                    fontWeight: 500,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    fontSize: 12.5,
                   }}
                 >
-                  {anyDegraded ? '存在切备链路' : '引擎运行正常'}
-                </span>
-              </div>
-              <div className="mono" style={{ marginTop: 6, fontSize: 11.5, color: 'var(--faint)' }}>
-                v{overview?.version ?? '0.1.0'}
-              </div>
-            </div>
-          </aside>
-
-          <div className="workspace">
-            <header className="topbar glass-surface">
-              <div className="topbar-title-group">
-                <h1>{activeNav.label}</h1>
-                {updatedText && <span className="pill-meta numeric">更新于 {updatedText}</span>}
-              </div>
-
-              <div className="topbar-tools">
-                <Button
-                  className="rigel-btn"
-                  icon={<RefreshCw size={14} />}
-                  loading={loading}
-                  onClick={refreshAll}
-                >
-                  刷新
-                </Button>
-                <div className="theme-controls" role="group" aria-label="主题切换">
-                  <button
-                    type="button"
-                    className={`theme-btn ${themePref === 'light' ? 'active' : ''}`}
-                    onClick={() => setThemePref('light')}
-                    title="浅色模式"
-                  >
-                    <Sun size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    className={`theme-btn ${themePref === 'dark' ? 'active' : ''}`}
-                    onClick={() => setThemePref('dark')}
-                    title="深色模式"
-                  >
-                    <Moon size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    className={`theme-btn ${themePref === 'system' ? 'active' : ''}`}
-                    onClick={() => setThemePref('system')}
-                    title="跟随系统"
-                  >
-                    <Monitor size={14} />
-                  </button>
-                </div>
-              </div>
-            </header>
-
-            {connError && (
-              <div
-                className="failover-banner"
-                style={{ borderColor: 'rgba(220,78,88,0.45)', background: 'var(--danger-soft)' }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <AlertTriangle size={17} style={{ color: 'var(--danger)', flexShrink: 0 }} />
-                  <span style={{ color: 'var(--ink)', fontSize: 13.5, fontWeight: 500 }}>
-                    {connError.message}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <span
+                      className="status-dot"
+                      style={
+                        offlineMsg
+                          ? { background: 'var(--danger)', boxShadow: '0 0 0 3px var(--danger-soft)' }
+                          : undefined
+                      }
+                    />
+                    <span
+                      style={{
+                        color: offlineMsg ? 'var(--danger)' : 'var(--success)',
+                        fontWeight: 500,
+                      }}
+                    >
+                      {offlineMsg ? '离线' : '在线'}
+                    </span>
+                  </div>
+                  <span className="mono" style={{ fontSize: 11.5, color: 'var(--faint)' }}>
+                    v{overview?.version ?? authStatus.version}
                   </span>
                 </div>
                 <Button
                   size="small"
                   className="rigel-btn"
-                  onClick={() => (connError.auth ? window.location.reload() : refreshAll())}
+                  icon={<LogOut size={13} strokeWidth={1.75} />}
+                  style={{ width: '100%', marginTop: 10 }}
+                  onClick={handleLogout}
                 >
-                  {connError.auth ? '重新登录' : '重试'}
+                  退出登录
                 </Button>
               </div>
-            )}
+            </aside>
 
-            <main className="workspace-main">
-              {nav === 'overview' && (
-                <OverviewPage
-                  overview={overview}
-                  config={configRes?.config ?? null}
-                  onRefresh={refreshAll}
-                  onInspectTrace={openTraceInFlow}
-                />
+            <div className="workspace">
+              <header className="topbar glass-surface">
+                <div className="topbar-title-group">
+                  <h1>{activeNav.label}</h1>
+                </div>
+
+                <div className="topbar-tools">
+                  <Button
+                    className="rigel-btn"
+                    icon={<RefreshCw size={14} strokeWidth={1.75} />}
+                    loading={loading}
+                    onClick={refreshAll}
+                  >
+                    刷新
+                  </Button>
+                  <div className="theme-controls" role="group" aria-label="主题切换">
+                    <button
+                      type="button"
+                      className={`theme-btn ${themePref === 'light' ? 'active' : ''}`}
+                      onClick={() => setThemePref('light')}
+                      title="浅色模式"
+                    >
+                      <Sun size={14} strokeWidth={1.75} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`theme-btn ${themePref === 'dark' ? 'active' : ''}`}
+                      onClick={() => setThemePref('dark')}
+                      title="深色模式"
+                    >
+                      <Moon size={14} strokeWidth={1.75} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`theme-btn ${themePref === 'system' ? 'active' : ''}`}
+                      onClick={() => setThemePref('system')}
+                      title="跟随系统"
+                    >
+                      <Monitor size={14} strokeWidth={1.75} />
+                    </button>
+                  </div>
+                </div>
+              </header>
+
+              {offlineMsg && (
+                <div
+                  className="failover-banner"
+                  style={{
+                    borderColor: 'rgba(220,78,88,0.45)',
+                    background: 'var(--danger-soft)',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <AlertTriangle size={17} strokeWidth={1.75} style={{ color: 'var(--danger)' }} />
+                    <span style={{ color: 'var(--ink)', fontSize: 13.5, fontWeight: 500 }}>
+                      {offlineMsg}
+                    </span>
+                  </div>
+                  <Button size="small" className="rigel-btn" onClick={refreshAll}>
+                    重试
+                  </Button>
+                </div>
               )}
-              {nav === 'flow' && (
-                <FlowPage
-                  config={configRes?.config ?? null}
-                  schema={schema}
-                  overview={overview}
-                  dark={dark}
-                  highlightTrace={highlightTrace}
-                  onClearTrace={() => setHighlightTrace(null)}
-                  onSaveConfig={saveConfig}
-                />
-              )}
-              {nav === 'resources' && (
-                <ResourcesPage
-                  config={configRes?.config ?? null}
-                  overview={overview}
-                  onSaveConfig={saveConfig}
-                  onRefresh={refreshAll}
-                />
-              )}
-              {nav === 'logs' && (
-                <LogsPage
-                  config={configRes?.config ?? null}
-                  overview={overview}
-                  onSaveConfig={saveConfig}
-                  onInspectTrace={openTraceInFlow}
-                />
-              )}
-              {nav === 'system' && (
-                <SystemPage
-                  configRes={configRes}
-                  overview={overview}
-                  onSaveConfig={saveConfig}
-                  onRefresh={refreshAll}
-                />
-              )}
-            </main>
+
+              <main className="workspace-main">
+                {nav === 'overview' && (
+                  <OverviewPage overview={overview} config={configRes?.config ?? null} />
+                )}
+                {nav === 'flow' && (
+                  <FlowPage
+                    config={configRes?.config ?? null}
+                    schema={schema}
+                    overview={overview}
+                    dark={dark}
+                    highlightTrace={highlightTrace}
+                    onClearTrace={() => setHighlightTrace(null)}
+                    onInspectTrace={openTraceInFlow}
+                    onSaveConfig={saveConfig}
+                    onRefresh={refreshAll}
+                  />
+                )}
+                {nav === 'resources' && (
+                  <ResourcesPage
+                    config={configRes?.config ?? null}
+                    overview={overview}
+                    onSaveConfig={saveConfig}
+                    onRefresh={refreshAll}
+                  />
+                )}
+                {nav === 'logs' && (
+                  <LogsPage
+                    config={configRes?.config ?? null}
+                    overview={overview}
+                    onSaveConfig={saveConfig}
+                    onInspectTrace={openTraceInFlow}
+                  />
+                )}
+                {nav === 'system' && (
+                  <SystemPage
+                    configRes={configRes}
+                    overview={overview}
+                    username={authStatus.username ?? 'admin'}
+                    onSaveConfig={saveConfig}
+                    onRefresh={refreshAll}
+                  />
+                )}
+              </main>
+            </div>
           </div>
-        </div>
+        )}
       </AntApp>
     </ConfigProvider>
   );

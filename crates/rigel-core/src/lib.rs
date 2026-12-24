@@ -12,13 +12,14 @@ pub mod telemetry;
 
 pub use condition::{CompiledPredicate, ResourceLookup, collect_condition_refs, parse_ptr_ip};
 pub use config::{
-    AdBlockConfig, AnyPolicy, ApiAuthConfig, ApiConfig, CONFIG_SCHEMA_VERSION, CacheConfig,
-    ConditionExpr, DomainSetConfig, DomainSetKind, EcsTransformConfig, FilterRdataTransformConfig,
-    IpSetConfig, LeafCondition, ListenerConfig, LocalDnsConfig, LocalRrConfig, LogConfig,
-    LogStoreConfig, NodeConfig, NodePosition, OptimizerConfig, QueryHealthConfig, RateLimitConfig,
-    RateLimitMode, ResourcesConfig, RigelConfig, ServerConfig, SubscriptionSource, SwitchCase,
-    UpstreamGroupConfig, UpstreamServerConfig, WeightedUpstreamRef, WorkflowConfig, WorkflowEdge,
-    WorkflowNode, config_version, load_config_file, parse_config_str,
+    AdBlockConfig, AnyPolicy, ApiAuthConfig, ApiConfig, ApiTokenConfig, CONFIG_SCHEMA_VERSION,
+    CacheConfig, ConditionExpr, DomainSetConfig, DomainSetKind, EcsTransformConfig,
+    FilterRdataTransformConfig, IpSetConfig, LeafCondition, ListenerConfig, LocalDnsConfig,
+    LocalRrConfig, LogConfig, LogStoreConfig, NodeConfig, NodePosition, OptimizerConfig,
+    QueryHealthConfig, RateLimitConfig, RateLimitMode, RemoteLogTargetConfig, ResourcesConfig,
+    RigelConfig, ServerConfig, SubscriptionSource, SwitchCase, UpstreamGroupConfig,
+    UpstreamServerConfig, WeightedUpstreamRef, WorkflowConfig, WorkflowEdge, WorkflowNode,
+    config_version, load_config_file, parse_config_str,
 };
 pub use context::{IngressMeta, Protocol, QueryContext, TraceHop};
 pub use dag::{SchemaCatalog, ValidationReport, WorkflowReport, build_schema_catalog, validate_config_graph};
@@ -27,5 +28,5 @@ pub use error::{Result, RigelError};
 pub use runtime::{DnsReply, PreparedReload, ReloadState, Runtime, RuntimeManager};
 pub use telemetry::{
     DeviceNameResolver, LogBuffer, LogEntry, OverviewStatsSnapshot, RingLogLayer, ServerStats,
-    TopItem, escape_prom_label, global_log_buffer,
+    TimeSeriesPoint, TimeSeriesSnapshot, TopItem, escape_prom_label, global_log_buffer,
 };
