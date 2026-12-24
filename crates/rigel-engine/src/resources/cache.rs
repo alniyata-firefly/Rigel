@@ -377,7 +377,12 @@ impl ShardedLru {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let shard_count = cores.next_power_of_two().clamp(16, 64);
+        let max_shards_for_cap = (max_entries / 4).max(1).next_power_of_two().min(64);
+        let shard_count = cores
+            .next_power_of_two()
+            .clamp(16, 64)
+            .min(max_shards_for_cap)
+            .max(1);
         let mut shards = Vec::with_capacity(shard_count);
         for _ in 0..shard_count {
             shards.push(Mutex::new(LruStore::new()));
@@ -388,8 +393,8 @@ impl ShardedLru {
             hasher: RandomState::new(),
             max_bytes,
             max_entries,
-            per_shard_max_bytes: (max_bytes / shard_count).max(64 * 1024),
-            per_shard_max_entries: (max_entries / shard_count).max(64),
+            per_shard_max_bytes: (max_bytes / shard_count).max(4096),
+            per_shard_max_entries: (max_entries / shard_count).max(1),
         }
     }
 

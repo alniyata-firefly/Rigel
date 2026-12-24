@@ -42,6 +42,19 @@ RIGEL_BIN = os.environ.get("RIGEL_BIN", "/data/cargo-target/rigel/release/rigel"
 
 
 def free_port(kind="tcp"):
+    if kind == "udp":
+        # Verify BOTH UDP and TCP can bind the same port (DualUdpTcpMock / DNS listeners).
+        for _ in range(50):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as su:
+                su.bind(("127.0.0.1", 0))
+                p = su.getsockname()[1]
+                try:
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as st:
+                        st.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        st.bind(("127.0.0.1", p))
+                    return p
+                except OSError:
+                    continue
     st = socket.SOCK_STREAM if kind == "tcp" else socket.SOCK_DGRAM
     with socket.socket(socket.AF_INET, st) as s:
         s.bind(("127.0.0.1", 0))
