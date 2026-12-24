@@ -14,7 +14,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Buf;
 use dashmap::DashMap;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto as hyper_auto;
 use rigel_core::{
     DnsReply, IngressMeta, ListenerConfig, Protocol, Result, RigelError, RuntimeManager,
@@ -1464,10 +1464,12 @@ async fn run_doh_loop(
                     let mut builder = hyper_auto::Builder::new(TokioExecutor::new());
                     builder
                         .http1()
+                        .timer(TokioTimer::new())
                         .header_read_timeout(Duration::from_secs(10))
                         .keep_alive(true);
                     builder
                         .http2()
+                        .timer(TokioTimer::new())
                         .max_concurrent_streams(64)
                         .keep_alive_interval(Some(Duration::from_secs(20)))
                         .keep_alive_timeout(Duration::from_secs(10));

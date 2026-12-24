@@ -1098,6 +1098,60 @@ fn run_from_node<'a>(
                         ctx.skip_parent_cache = true;
                     }
 
+                    let mut fallback_handled = false;
+                    let needs_fallback = match &res {
+                        Ok(()) => !is_acceptable_query_reply(&sub),
+                        Err(_) => true,
+                    };
+                    if needs_fallback {
+                        if let Some(h) = health {
+                            match &res {
+                                Ok(()) => h.record_failure("upstream returned SERVFAIL/REFUSED".into()),
+                                Err(err) if !err.is_spoof_mismatch() => h.record_failure(err.to_string()),
+                                Err(_) => {}
+                            }
+                        }
+                        if !served_by_backup && !backup_upstream_ids.is_empty() {
+                            let b_groups: Vec<Arc<UpstreamGroupResource>> = backup_upstream_ids
+                                .iter()
+                                .filter_map(|id| resources.upstreams.get(id).cloned())
+                                .collect();
+                            let mut b_sub = ctx.fork_for_subquery(ctx.request.clone());
+                            let b_res = if strategy == "race_merge" && b_groups.len() > 1 {
+                                race_merge_groups(
+                                    &b_groups,
+                                    &mut b_sub,
+                                    *aggregate_window,
+                                    *max_merge_ips,
+                                )
+                                .await
+                            } else if let Some(first) = b_groups.first() {
+                                first.query_ctx(&mut b_sub).await
+                            } else {
+                                Err(RigelError::Runtime("backup upstream group missing".into()))
+                            };
+                            if b_res.is_ok() && is_acceptable_query_reply(&b_sub) {
+                                if *skip_cache_on_failover {
+                                    ctx.skip_parent_cache = true;
+                                }
+                                ctx.merge_from_branch(b_sub);
+                                ctx.record_hop(
+                                    &wf.id,
+                                    &node.id,
+                                    node.node_type,
+                                    "ok",
+                                    "backup_fallback",
+                                );
+                                cur = edges.get("ok").copied();
+                                fallback_handled = true;
+                            }
+                        }
+                    }
+
+                    if fallback_handled {
+                        continue;
+                    }
+
                     match res {
                         Ok(()) if is_acceptable_query_reply(&sub) => {
                             if let Some(h) = health {
@@ -1108,9 +1162,6 @@ fn run_from_node<'a>(
                             cur = edges.get("ok").copied();
                         }
                         Ok(()) => {
-                            if let Some(h) = health {
-                                h.record_failure("upstream returned SERVFAIL/REFUSED".into());
-                            }
                             if let Some(&err_next) = edges.get("error") {
                                 ctx.merge_from_branch(sub);
                                 ctx.record_hop(&wf.id, &node.id, node.node_type, "error", "bad_rcode");
@@ -1125,11 +1176,6 @@ fn run_from_node<'a>(
                             }
                         }
                         Err(err) => {
-                            if let Some(h) = health
-                                && !err.is_spoof_mismatch()
-                            {
-                                h.record_failure(err.to_string());
-                            }
                             if let Some(&err_next) = edges.get("error") {
                                 ctx.record_hop(&wf.id, &node.id, node.node_type, "error", err.to_string());
                                 cur = Some(err_next);
