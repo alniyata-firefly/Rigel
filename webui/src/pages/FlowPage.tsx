@@ -2008,17 +2008,33 @@ export default function FlowPage({
                     </div>
                     {(selectedNode.config.egress_probe_ids?.length ?? 0) > 1 && (
                       <Space wrap>
+                        <Select
+                          size="small"
+                          style={{ width: 120 }}
+                          value={selectedNode.config.aggregate_mode || 'sync'}
+                          options={[
+                            { value: 'sync', label: '同步合并' },
+                            { value: 'background', label: '后台合并' },
+                          ]}
+                          onChange={(v) =>
+                            patchSelectedNode((n) =>
+                              n.config.type === 'query'
+                                ? { ...n, config: { ...n.config, aggregate_mode: v } }
+                                : n,
+                            )
+                          }
+                        />
                         <InputNumber
                           size="small"
                           min={0}
                           max={2000}
                           addonBefore="合并等待"
                           addonAfter="ms"
-                          value={selectedNode.config.aggregate_window_ms ?? 80}
+                          value={selectedNode.config.aggregate_window_ms ?? 30}
                           onChange={(v) =>
                             patchSelectedNode((n) =>
                               n.config.type === 'query'
-                                ? { ...n, config: { ...n.config, aggregate_window_ms: v ?? 80 } }
+                                ? { ...n, config: { ...n.config, aggregate_window_ms: v ?? 30 } }
                                 : n,
                             )
                           }

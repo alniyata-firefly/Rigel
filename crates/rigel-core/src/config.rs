@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use crate::context::Protocol;
 use crate::error::{Result, RigelError};
 
-pub const CONFIG_SCHEMA_VERSION: &str = "0.4.0";
+pub const CONFIG_SCHEMA_VERSION: &str = "0.4.1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RigelConfig {
@@ -872,6 +872,10 @@ pub enum NodeConfig {
         /// When true, DNS queries sent for each probe also inherit that probe's DSCP/SO_MARK/bind settings.
         #[serde(default)]
         apply_probe_egress_binding: bool,
+        /// Multi-probe aggregation mode: "sync" (default, wait up to aggregate_window_ms) |
+        /// "background" (return fastest ISP immediately with 0ms wait, merge remaining ISPs in background into cache).
+        #[serde(default)]
+        aggregate_mode: String,
         #[serde(default = "default_agg_window_ms")]
         aggregate_window_ms: u64,
         #[serde(default = "default_max_merge_ips")]

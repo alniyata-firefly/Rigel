@@ -189,8 +189,16 @@ pub fn validate_config_graph(cfg: &RigelConfig) -> Result<ValidationReport> {
                     strategy,
                     hedge_delay_ms,
                     egress_probe_ids: node_probe_ids,
+                    aggregate_mode,
                     ..
                 } => {
+                    let am = aggregate_mode.trim().to_ascii_lowercase();
+                    if !matches!(am.as_str(), "" | "sync" | "background") {
+                        return Err(RigelError::Config(format!(
+                            "workflow '{}' query node '{}' has invalid aggregate_mode '{}' (use sync/background)",
+                            wf.id, node.id, aggregate_mode
+                        )));
+                    }
                     if upstreams.is_empty() {
                         return Err(RigelError::Config(format!(
                             "workflow '{}' query node '{}' requires at least one upstream group",

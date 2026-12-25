@@ -30,10 +30,10 @@ use rigel_proto::{
 };
 
 use crate::resources::ResourceHub;
-use crate::resources::cache::{CacheKey, SingleflightAcquire};
+use crate::resources::cache::{CacheKey, CacheResource, SingleflightAcquire};
 use crate::resources::rate_limit::RateLimitDecision;
 use crate::resources::upstreams::{
-    UpstreamGroupResource, race_merge_groups, race_merge_probe_branches,
+    BgProbeMerge, UpstreamGroupResource, race_merge_groups, race_merge_probe_branches_with_mode,
 };
 
 const MAX_RECURSION_DEPTH: u8 = 16;
@@ -164,6 +164,7 @@ pub enum CompiledNodeBody {
         hedge_delay: Duration,
         egress_probe_ids: Vec<String>,
         apply_probe_egress_binding: bool,
+        aggregate_background: bool,
         aggregate_window: Duration,
         max_merge_ips: usize,
         health_key: Option<String>,
@@ -227,6 +228,7 @@ fn compile_workflow(wf: &WorkflowConfig) -> Result<CompiledWorkflow> {
                 hedge_delay_ms,
                 egress_probe_ids,
                 apply_probe_egress_binding,
+                aggregate_mode,
                 aggregate_window_ms,
                 max_merge_ips,
                 health,
@@ -261,6 +263,9 @@ fn compile_workflow(wf: &WorkflowConfig) -> Result<CompiledWorkflow> {
                         .filter(|s| !s.is_empty())
                         .collect(),
                     apply_probe_egress_binding: *apply_probe_egress_binding,
+                    aggregate_background: aggregate_mode
+                        .trim()
+                        .eq_ignore_ascii_case("background"),
                     aggregate_window: Duration::from_millis((*aggregate_window_ms).min(2000)),
                     max_merge_ips: (*max_merge_ips).clamp(1, 64),
                     health_key: health.enabled.then(|| format!("{}:{}", wf.id, n.id)),
@@ -642,7 +647,7 @@ pub fn run_workflow<'a>(
         }
 
         ctx.recursion_depth += 1;
-        let outcome = run_from_node(workflows, resources, wf, wf.entry_idx, ctx).await;
+        let outcome = run_from_node(workflows, resources, wf, wf.entry_idx, ctx, None).await;
         ctx.recursion_depth -= 1;
 
         if let Some(ref ls) = log_store {
@@ -652,12 +657,20 @@ pub fn run_workflow<'a>(
     })
 }
 
+#[derive(Clone)]
+struct ActiveCacheScope {
+    cache: Arc<CacheResource>,
+    key: CacheKey,
+    fg_done_rx: tokio::sync::watch::Receiver<bool>,
+}
+
 fn run_from_node<'a>(
     workflows: &'a Arc<CompiledWorkflowSet>,
     resources: &'a Arc<ResourceHub>,
     wf: &'a CompiledWorkflow,
     start_idx: usize,
     ctx: &'a mut QueryContext,
+    parent_cache: Option<ActiveCacheScope>,
 ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
     Box::pin(async move {
         let mut cur = Some(start_idx);
@@ -762,8 +775,15 @@ fn run_from_node<'a>(
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 if let Some(wf_bg) = wfs.workflows.get(&wf_id) {
-                                    let r = run_from_node(&wfs, &res, wf_bg, miss_idx, &mut bg_ctx)
-                                        .await;
+                                    let r = run_from_node(
+                                        &wfs,
+                                        &res,
+                                        wf_bg,
+                                        miss_idx,
+                                        &mut bg_ctx,
+                                        None,
+                                    )
+                                    .await;
                                     if r.is_ok() {
                                         let _ = cache_bg.store_from_ctx(&key_bg, &mut bg_ctx, false);
                                     }
@@ -782,7 +802,7 @@ fn run_from_node<'a>(
                     };
 
                     let Some(key) = key_opt else {
-                        return run_from_node(workflows, resources, wf, miss_idx, ctx).await;
+                        return run_from_node(workflows, resources, wf, miss_idx, ctx, None).await;
                     };
 
                     match cache.acquire_singleflight(key.clone()) {
@@ -813,14 +833,29 @@ fn run_from_node<'a>(
                                 cur = edges.get("hit").copied();
                                 continue;
                             }
-                            return run_from_node(workflows, resources, wf, miss_idx, ctx).await;
+                            return run_from_node(workflows, resources, wf, miss_idx, ctx, None).await;
                         }
                         SingleflightAcquire::Leader(guard) => {
                             cache.record_miss();
                             let prev_skip = ctx.skip_parent_cache;
                             ctx.skip_parent_cache = false;
-                            let res = run_from_node(workflows, resources, wf, miss_idx, ctx).await;
+                            let (fg_done_tx, fg_done_rx) = tokio::sync::watch::channel(false);
+                            let scope = ActiveCacheScope {
+                                cache: cache.clone(),
+                                key: key.clone(),
+                                fg_done_rx,
+                            };
+                            let res = run_from_node(
+                                workflows,
+                                resources,
+                                wf,
+                                miss_idx,
+                                ctx,
+                                Some(scope),
+                            )
+                            .await;
                             let shared = cache.store_from_ctx(&key, ctx, res.is_err());
+                            let _ = fg_done_tx.send(true);
                             guard.finish(shared);
                             ctx.skip_parent_cache |= prev_skip;
                             return res;
@@ -838,6 +873,7 @@ fn run_from_node<'a>(
                     hedge_delay,
                     egress_probe_ids,
                     apply_probe_egress_binding,
+                    aggregate_background,
                     aggregate_window,
                     max_merge_ips,
                     health_key,
@@ -895,13 +931,25 @@ fn run_from_node<'a>(
 
                     let mut sub = ctx.fork_for_subquery(ctx.request.clone());
                     let mut served_by_backup = false;
+                    let mut pending_bg_merge: Option<BgProbeMerge> = None;
+                    let use_bg_merge = *aggregate_background && parent_cache.is_some();
                     let query_fut = async {
                         if !egress_probe_ids.is_empty() && !groups.is_empty() {
                             let qtype = ctx.first_qtype();
                             let respect_priv = ecs_privacy_zero(&ctx.request);
+                            let can_merge_multi_isp =
+                                matches!(qtype, Some(RecordType::A | RecordType::AAAA));
+                            let probe_slice: Vec<&String> =
+                                if can_merge_multi_isp || egress_probe_ids.len() == 1 {
+                                    egress_probe_ids.iter().collect()
+                                } else {
+                                    let idx = (rr_cursor.fetch_add(1, Ordering::Relaxed) as usize)
+                                        % egress_probe_ids.len();
+                                    vec![&egress_probe_ids[idx]]
+                                };
                             let mut branches: Vec<(Arc<UpstreamGroupResource>, Option<ClientSubnet>)> =
                                 Vec::new();
-                            for pid in egress_probe_ids {
+                            for pid in probe_slice {
                                 let ecs_opt = if respect_priv {
                                     None
                                 } else {
@@ -933,12 +981,21 @@ fn run_from_node<'a>(
                                 }
                                 grp.query_ctx(&mut sub).await
                             } else if !branches.is_empty() {
-                                let agg = if aggregate_window.is_zero() {
-                                    Duration::from_millis(80)
+                                let agg = if aggregate_window.is_zero() && !use_bg_merge {
+                                    Duration::from_millis(30)
                                 } else {
                                     *aggregate_window
                                 };
-                                race_merge_probe_branches(branches, &mut sub, agg, *max_merge_ips).await
+                                let bg_opt = race_merge_probe_branches_with_mode(
+                                    branches,
+                                    &mut sub,
+                                    agg,
+                                    *max_merge_ips,
+                                    use_bg_merge,
+                                )
+                                .await?;
+                                pending_bg_merge = bg_opt;
+                                Ok(())
                             } else {
                                 groups[0].query_ctx(&mut sub).await
                             }
@@ -1159,7 +1216,50 @@ fn run_from_node<'a>(
                             }
                             ctx.merge_from_branch(sub);
                             ctx.record_hop(&wf.id, &node.id, node.node_type, "ok", "");
-                            cur = edges.get("ok").copied();
+                            let ok_next = edges.get("ok").copied();
+                            if !served_by_backup
+                                && !ctx.skip_parent_cache
+                                && let Some(bg_merge) = pending_bg_merge.take()
+                                && let Some(scope) = parent_cache.clone()
+                                && let Some(permit) = scope.cache.try_acquire_prefetch_permit()
+                            {
+                                let wfs = workflows.clone();
+                                let res_hub = resources.clone();
+                                let wf_id = wf.id.clone();
+                                let mut bg_ctx = ctx.fork_for_subquery(ctx.request.clone());
+                                bg_ctx.trace_enabled = false;
+                                bg_ctx.allow_wire_fastpath = false;
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let Some(merged_msg) = bg_merge.collect().await else {
+                                        return;
+                                    };
+                                    bg_ctx.set_response(merged_msg);
+                                    if let (Some(next_idx), Some(wf_bg)) =
+                                        (ok_next, wfs.workflows.get(&wf_id))
+                                    {
+                                        let r = run_from_node(
+                                            &wfs,
+                                            &res_hub,
+                                            wf_bg,
+                                            next_idx,
+                                            &mut bg_ctx,
+                                            None,
+                                        )
+                                        .await;
+                                        if r.is_err()
+                                            || bg_ctx.skip_parent_cache
+                                            || bg_ctx.drop_response
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    let mut rx = scope.fg_done_rx;
+                                    let _ = rx.wait_for(|&done| done).await;
+                                    let _ = scope.cache.store_from_ctx(&scope.key, &mut bg_ctx, false);
+                                });
+                            }
+                            cur = ok_next;
                         }
                         Ok(()) => {
                             if let Some(&err_next) = edges.get("error") {
@@ -1207,7 +1307,15 @@ fn run_from_node<'a>(
                         // Continue downstream with redirected name if there is a next node, then restore!
                         if let Some(&next_idx) = edges.get("out") {
                             ctx.record_hop(&wf.id, &node.id, node.node_type, "out", "redirect");
-                            let res = run_from_node(workflows, resources, wf, next_idx, ctx).await;
+                            let res = run_from_node(
+                                workflows,
+                                resources,
+                                wf,
+                                next_idx,
+                                ctx,
+                                parent_cache.clone(),
+                            )
+                            .await;
                             restore_redirect(ctx, orig_name, &target_domain);
                             return res;
                         }

@@ -3,7 +3,9 @@
 //! per-Query-node stateful health failover.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,9 +17,9 @@ use rigel_core::{
 };
 use rigel_net::{UpstreamConfig, UpstreamMetricsSnapshot, UpstreamTransport};
 use rigel_proto::{
-    ClientSubnet, IpClass, Message, Query, RecordType, ResponseCode, ResponseDisposition,
-    classify_ip, classify_response, decode_message, ecs_privacy_zero, encode_message,
-    extract_answer_ips, mask_ip, merge_positive_addresses, parse_fqdn, set_ecs,
+    ClientSubnet, IpClass, Message, NegativeKind, Query, RecordType, ResponseCode,
+    ResponseDisposition, classify_ip, classify_response, decode_message, ecs_privacy_zero,
+    encode_message, extract_answer_ips, mask_ip, merge_positive_addresses, parse_fqdn, set_ecs,
 };
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol as SockProto, Socket, Type};
@@ -814,8 +816,13 @@ impl UpstreamGroupResource {
                                 best = Some((slot.spec.id.clone(), rtt_ms, msg, disp, is_sinkhole));
                             }
                             if disp.negative_kind().is_some() && negative_deadline.is_none() {
+                                let grace_ms = if self.policy == SelectionPolicy::Balanced {
+                                    35
+                                } else {
+                                    75
+                                };
                                 negative_deadline = Some(
-                                    tokio::time::Instant::now() + Duration::from_millis(200),
+                                    tokio::time::Instant::now() + Duration::from_millis(grace_ms),
                                 );
                             }
                         }
@@ -973,7 +980,7 @@ pub async fn race_merge_groups(
                     if disp.negative_kind().is_some() && negative_deadline.is_none() {
                         negative_deadline = Some(
                             tokio::time::Instant::now()
-                                + aggregate_window.max(Duration::from_millis(120)),
+                                + aggregate_window.max(Duration::from_millis(60)),
                         );
                     }
                 }
@@ -1018,6 +1025,50 @@ pub async fn race_merge_groups(
     Err(last_err.unwrap_or_else(|| RigelError::Network("all race_merge groups failed".into())))
 }
 
+/// Remaining in-flight probe branches handed off to a bounded background task when
+/// `aggregate_mode == "background"`, allowing the client to receive the fastest ISP reply
+/// immediately (0ms wait) while the full multi-ISP merged IP pool enriches the cache.
+pub struct BgProbeMerge {
+    base_msg: Message,
+    question: Option<Query>,
+    qtype: RecordType,
+    max_ips: usize,
+    window: Duration,
+    futs: FuturesUnordered<Pin<Box<dyn Future<Output = (Result<()>, QueryContext)> + Send>>>,
+}
+
+impl BgProbeMerge {
+    /// Collect remaining in-flight probe responses up to `window` and merge positive A/AAAA pools.
+    /// Returns `Some(merged_msg)` only when at least one additional positive response arrived.
+    pub async fn collect(mut self) -> Option<Message> {
+        let mut extras = Vec::new();
+        let deadline = tokio::time::Instant::now() + self.window;
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, self.futs.next()).await {
+                Ok(Some((Ok(()), sub))) => {
+                    if let Some(m) = sub.response
+                        && classify_response(&m, self.question.as_ref()).is_complete_positive()
+                        && !is_unspecified_only_answer(&m)
+                    {
+                        extras.push(m);
+                    }
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        if extras.is_empty() {
+            return None;
+        }
+        merge_positive_addresses(&mut self.base_msg, &extras, self.qtype, self.max_ips);
+        Some(self.base_msg)
+    }
+}
+
 /// Fan out a single query across multiple `(UpstreamGroupResource, Option<ClientSubnet>)` branches
 /// (e.g. multi-ISP egress probes on a single public DoH upstream) and merge positive A/AAAA pools.
 pub async fn race_merge_probe_branches(
@@ -1026,9 +1077,26 @@ pub async fn race_merge_probe_branches(
     aggregate_window: Duration,
     max_ips: usize,
 ) -> Result<()> {
+    let _ = race_merge_probe_branches_with_mode(branches, ctx, aggregate_window, max_ips, false)
+        .await?;
+    Ok(())
+}
+
+/// Like [`race_merge_probe_branches`], with optional zero-wait background aggregation:
+/// when `background_merge` is `true`, returns immediately on the first positive A/AAAA reply and
+/// returns `Some(BgProbeMerge)` holding the remaining in-flight branches for background cache merge.
+pub async fn race_merge_probe_branches_with_mode(
+    branches: Vec<(Arc<UpstreamGroupResource>, Option<ClientSubnet>)>,
+    ctx: &mut QueryContext,
+    aggregate_window: Duration,
+    max_ips: usize,
+    background_merge: bool,
+) -> Result<Option<BgProbeMerge>> {
     let question = ctx.first_query().cloned();
     let qtype = ctx.first_qtype().unwrap_or(RecordType::A);
-    let mut futs = FuturesUnordered::new();
+    let mut futs: FuturesUnordered<
+        Pin<Box<dyn Future<Output = (Result<()>, QueryContext)> + Send>>,
+    > = FuturesUnordered::new();
 
     for (grp, ecs_opt) in branches {
         let mut req = ctx.request.clone();
@@ -1036,10 +1104,10 @@ pub async fn race_merge_probe_branches(
             set_ecs(&mut req, Some(cs));
         }
         let mut sub = ctx.fork_for_subquery(req);
-        futs.push(async move {
+        futs.push(Box::pin(async move {
             let res = grp.query_ctx(&mut sub).await;
             (res, sub)
-        });
+        }));
     }
 
     let mut primary: Option<(Message, QueryContext, ResponseDisposition)> = None;
@@ -1075,11 +1143,20 @@ pub async fn race_merge_probe_branches(
                     if primary.is_none() {
                         primary = Some((msg, sub, disp));
                     }
-                    if disp.negative_kind().is_some() && negative_deadline.is_none() {
-                        negative_deadline = Some(
-                            tokio::time::Instant::now()
-                                + aggregate_window.max(Duration::from_millis(120)),
-                        );
+                    if let Some(neg) = disp.negative_kind() {
+                        // NXDOMAIN has no per-ISP CDN answers to aggregate; return immediately.
+                        if neg == NegativeKind::NxDomain {
+                            break;
+                        }
+                        // For NODATA (e.g. IPv4-only domain AAAA), bound wait strictly to aggregate_window
+                        // instead of stacking another 120ms floor on top of the inner upstream race.
+                        if negative_deadline.is_none() {
+                            if aggregate_window.is_zero() {
+                                break;
+                            }
+                            negative_deadline =
+                                Some(tokio::time::Instant::now() + aggregate_window);
+                        }
                     }
                 }
             }
@@ -1088,36 +1165,48 @@ pub async fn race_merge_probe_branches(
     }
 
     if let Some((mut base_msg, mut base_sub, disp)) = primary {
-        if disp.is_complete_positive()
-            && !aggregate_window.is_zero()
-            && matches!(qtype, RecordType::A | RecordType::AAAA)
-        {
-            let deadline = tokio::time::Instant::now() + aggregate_window;
-            loop {
-                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if rem.is_zero() {
-                    break;
-                }
-                match tokio::time::timeout(rem, futs.next()).await {
-                    Ok(Some((Ok(()), sub))) => {
-                        if let Some(m) = sub.response
-                            && classify_response(&m, question.as_ref()).is_complete_positive()
-                            && !is_unspecified_only_answer(&m)
-                        {
-                            extras.push(m);
-                        }
-                    }
-                    Ok(Some(_)) => {}
-                    _ => break,
-                }
+        if disp.is_complete_positive() && matches!(qtype, RecordType::A | RecordType::AAAA) {
+            if background_merge && !futs.is_empty() {
+                let bg = BgProbeMerge {
+                    base_msg: base_msg.clone(),
+                    question,
+                    qtype,
+                    max_ips,
+                    window: aggregate_window.max(Duration::from_millis(300)),
+                    futs,
+                };
+                base_sub.set_response(base_msg);
+                ctx.merge_from_branch(base_sub);
+                return Ok(Some(bg));
             }
-            if !extras.is_empty() {
-                merge_positive_addresses(&mut base_msg, &extras, qtype, max_ips);
+            if !aggregate_window.is_zero() {
+                let deadline = tokio::time::Instant::now() + aggregate_window;
+                loop {
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(rem, futs.next()).await {
+                        Ok(Some((Ok(()), sub))) => {
+                            if let Some(m) = sub.response
+                                && classify_response(&m, question.as_ref()).is_complete_positive()
+                                && !is_unspecified_only_answer(&m)
+                            {
+                                extras.push(m);
+                            }
+                        }
+                        Ok(Some(_)) => {}
+                        _ => break,
+                    }
+                }
+                if !extras.is_empty() {
+                    merge_positive_addresses(&mut base_msg, &extras, qtype, max_ips);
+                }
             }
         }
         base_sub.set_response(base_msg);
         ctx.merge_from_branch(base_sub);
-        return Ok(());
+        return Ok(None);
     }
 
     Err(last_err.unwrap_or_else(|| RigelError::Network("all egress-probe branches failed".into())))

@@ -217,6 +217,7 @@ impl QueryContext {
         copy.single_upstream_probe = self.single_upstream_probe;
         copy.client_scoped = self.client_scoped;
         copy.device_name = self.device_name.clone();
+        copy.route_label = self.route_label.clone();
         copy.recursion_depth = self.recursion_depth;
         copy.trace_enabled = self.trace_enabled;
         copy.allow_wire_fastpath = false;
@@ -239,7 +240,9 @@ impl QueryContext {
         self.cache_hit = branch.cache_hit;
         self.upstream_id = branch.upstream_id;
         self.upstream_rtt_ms = branch.upstream_rtt_ms;
-        self.route_label = branch.route_label;
+        if branch.route_label.is_some() {
+            self.route_label = branch.route_label;
+        }
         self.blocked = branch.blocked;
         self.drop_response = branch.drop_response;
         self.authoritative_flags = branch.authoritative_flags;

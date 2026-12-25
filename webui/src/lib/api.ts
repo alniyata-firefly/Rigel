@@ -400,6 +400,7 @@ export type NodeConfig =
       hedge_delay_ms?: number;
       egress_probe_ids?: string[];
       apply_probe_egress_binding?: boolean;
+      aggregate_mode?: 'sync' | 'background' | string;
       aggregate_window_ms?: number;
       max_merge_ips?: number;
       health?: QueryHealthConfig;

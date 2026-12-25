@@ -48,13 +48,16 @@ jobs:
         include:
           - runner: ubuntu-24.04
             target_name: rigel-linux-amd64
-            rustflags: "-C target-cpu=x86-64-v2"
+            rust_target: x86_64-unknown-linux-musl
+            rustflags: "-C target-cpu=x86-64-v2 -C target-feature=+crt-static"
           - runner: ubuntu-24.04
             target_name: rigel-linux-amd64-v3
-            rustflags: "-C target-cpu=x86-64-v3"
+            rust_target: x86_64-unknown-linux-musl
+            rustflags: "-C target-cpu=x86-64-v3 -C target-feature=+crt-static"
           - runner: ubuntu-24.04-arm
             target_name: rigel-linux-arm64
-            rustflags: ""
+            rust_target: aarch64-unknown-linux-musl
+            rustflags: "-C target-feature=+crt-static"
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repository
@@ -70,23 +73,32 @@ jobs:
           name: webui-dist
           path: webui/dist
 
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "release-${{ matrix.target_name }}"
+          shared-key: "release-musl-${{ matrix.target_name }}"
 
       - name: Build release binary
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
-        run: cargo build --release --locked
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: cargo build --release --locked --target "${{ matrix.rust_target }}"
 
       - name: Package release archive
         run: |
           mkdir -p dist
-          cp target/release/rigel dist/rigel
+          cp "target/${{ matrix.rust_target }}/release/rigel" dist/rigel
           cp config.example.json dist/config.example.json
           cp LICENSE dist/LICENSE
           tar -C dist -czf "${{ matrix.target_name }}.tar.gz" rigel config.example.json LICENSE

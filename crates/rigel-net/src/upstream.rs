@@ -10,7 +10,7 @@ use bytes::Buf;
 use dashmap::DashMap;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rigel_core::{Result, RigelError};
 use rigel_proto::{
     Message, RecordType, ResponseCode, decode_message, encode_message, extract_ecs,
@@ -31,6 +31,7 @@ use crate::tls::build_client_tls_config;
 const MAX_DNS_WIRE_BYTES: usize = 65_535;
 const DEFAULT_PER_UPSTREAM_INFLIGHT: usize = 512;
 const MUX_MAX_LIFETIME: Duration = Duration::from_secs(300);
+const DIRECT_DOH_H1_MAX_IDLE: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpstreamConfig {
@@ -664,14 +665,443 @@ impl QuicPool {
     }
 }
 
-#[derive(Clone)]
-struct DirectDohTarget {
+struct H2Conn {
+    sender: hyper::client::conn::http2::SendRequest<Full<Bytes>>,
+    created_at: Instant,
+}
+
+impl H2Conn {
+    fn is_usable(&self) -> bool {
+        self.sender.is_ready() && self.created_at.elapsed() < MUX_MAX_LIFETIME
+    }
+}
+
+struct H1Conn {
+    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    created_at: Instant,
+    last_used: Instant,
+}
+
+impl H1Conn {
+    fn is_usable(&self, idle_timeout: Duration) -> bool {
+        self.sender.is_ready()
+            && self.created_at.elapsed() < MUX_MAX_LIFETIME
+            && self.last_used.elapsed() < idle_timeout
+    }
+}
+
+enum DohDirectOutcome {
+    Ok(Message),
+    TransportErr(RigelError),
+    AppErr(RigelError),
+}
+
+/// Persistent HTTP/2 (multiplexed) + HTTP/1.1 (keep-alive) pool for egress-bound DoH upstreams
+/// (`dscp`, `so_mark`, `bind_interface`, `bind_ip`, or `proxy`).
+struct DirectDohPool {
     target: Arc<DynamicTarget>,
     is_https: bool,
     host_header: String,
     path_and_query: String,
+    h2_uri: String,
     server_name: String,
     connector: TlsConnector,
+    egress: EgressOpts,
+    idle_timeout: Duration,
+    h2_conn: Mutex<Option<Arc<H2Conn>>>,
+    h1_idle: Mutex<Vec<H1Conn>>,
+    prefer_h1: AtomicBool,
+}
+
+impl DirectDohPool {
+    async fn invalidate_h2(&self, broken: &Arc<H2Conn>) {
+        let mut guard = self.h2_conn.lock().await;
+        if let Some(cur) = guard.as_ref()
+            && Arc::ptr_eq(cur, broken)
+        {
+            *guard = None;
+        }
+    }
+
+    async fn pop_h1_idle(&self) -> Option<H1Conn> {
+        let mut guard = self.h1_idle.lock().await;
+        while let Some(c) = guard.pop() {
+            if c.is_usable(self.idle_timeout) {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    async fn return_h1_idle(&self, mut conn: H1Conn) {
+        conn.last_used = Instant::now();
+        if !conn.is_usable(self.idle_timeout) {
+            return;
+        }
+        let mut guard = self.h1_idle.lock().await;
+        guard.retain(|c| c.is_usable(self.idle_timeout));
+        if guard.len() < DIRECT_DOH_H1_MAX_IDLE {
+            guard.push(conn);
+        }
+    }
+
+    async fn decode_response(
+        upstream_id: &str,
+        resp: hyper::Response<hyper::body::Incoming>,
+    ) -> (DohDirectOutcome, bool) {
+        let server_close = resp.version() == hyper::Version::HTTP_10
+            || resp
+                .headers()
+                .get(hyper::header::CONNECTION)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
+
+        if !resp.status().is_success() {
+            return (
+                DohDirectOutcome::AppErr(RigelError::Network(format!(
+                    "DoH upstream '{upstream_id}' HTTP {}",
+                    resp.status()
+                ))),
+                false,
+            );
+        }
+        let ctype = resp
+            .headers()
+            .get(hyper::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !ctype
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("application/dns-message")
+        {
+            return (
+                DohDirectOutcome::AppErr(RigelError::Network(format!(
+                    "DoH upstream '{upstream_id}' returned invalid Content-Type '{ctype}'"
+                ))),
+                false,
+            );
+        }
+        let mut body_stream = resp.into_body();
+        let mut body = Vec::with_capacity(512);
+        while let Some(frame) = body_stream.frame().await {
+            let frame = match frame {
+                Ok(f) => f,
+                Err(e) => {
+                    return (
+                        DohDirectOutcome::TransportErr(RigelError::Network(format!(
+                            "DoH body read failed: {e}"
+                        ))),
+                        false,
+                    );
+                }
+            };
+            if let Ok(data) = frame.into_data() {
+                if body.len() + data.len() > MAX_DNS_WIRE_BYTES {
+                    return (
+                        DohDirectOutcome::AppErr(RigelError::Network(format!(
+                            "DoH upstream '{upstream_id}' response exceeded 65535 bytes"
+                        ))),
+                        false,
+                    );
+                }
+                body.extend_from_slice(&data);
+            }
+        }
+        match decode_message(&body) {
+            Ok(msg) => (DohDirectOutcome::Ok(msg), !server_close),
+            Err(e) => (DohDirectOutcome::AppErr(e.into()), !server_close),
+        }
+    }
+
+    async fn send_h2(
+        &self,
+        upstream_id: &str,
+        conn: &Arc<H2Conn>,
+        wire: Vec<u8>,
+    ) -> DohDirectOutcome {
+        let mut sender = conn.sender.clone();
+        if let Err(e) = sender.ready().await {
+            return DohDirectOutcome::TransportErr(RigelError::Network(format!(
+                "direct DoH H2 not ready: {e}"
+            )));
+        }
+        let req = match hyper::Request::builder()
+            .method(hyper::Method::POST)
+            .uri(&self.h2_uri)
+            .header("content-type", "application/dns-message")
+            .header("accept", "application/dns-message")
+            .header("content-length", wire.len().to_string())
+            .body(Full::new(Bytes::from(wire)))
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return DohDirectOutcome::AppErr(RigelError::Network(format!(
+                    "DoH request build failed: {e}"
+                )));
+            }
+        };
+        let resp = match sender.send_request(req).await {
+            Ok(r) => r,
+            Err(e) => {
+                return DohDirectOutcome::TransportErr(RigelError::Network(format!(
+                    "direct DoH H2 send failed: {e}"
+                )));
+            }
+        };
+        Self::decode_response(upstream_id, resp).await.0
+    }
+
+    async fn send_h1(
+        &self,
+        upstream_id: &str,
+        conn: &mut H1Conn,
+        wire: Vec<u8>,
+    ) -> (DohDirectOutcome, bool) {
+        if let Err(e) = conn.sender.ready().await {
+            return (
+                DohDirectOutcome::TransportErr(RigelError::Network(format!(
+                    "direct DoH HTTP/1.1 not ready: {e}"
+                ))),
+                false,
+            );
+        }
+        let req = match hyper::Request::builder()
+            .method(hyper::Method::POST)
+            .uri(&self.path_and_query)
+            .header("host", &self.host_header)
+            .header("connection", "keep-alive")
+            .header("content-type", "application/dns-message")
+            .header("accept", "application/dns-message")
+            .header("content-length", wire.len().to_string())
+            .body(Full::new(Bytes::from(wire)))
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    DohDirectOutcome::AppErr(RigelError::Network(format!(
+                        "DoH request build failed: {e}"
+                    ))),
+                    false,
+                );
+            }
+        };
+        let resp = match conn.sender.send_request(req).await {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    DohDirectOutcome::TransportErr(RigelError::Network(format!(
+                        "direct DoH send failed: {e}"
+                    ))),
+                    false,
+                );
+            }
+        };
+        Self::decode_response(upstream_id, resp).await
+    }
+
+    async fn query(&self, upstream_id: &str, wire: Vec<u8>) -> Result<Message> {
+        for attempt in 0..2 {
+            // Fast path 1: warm multiplexed HTTP/2 connection (zero TCP/TLS handshake).
+            if self.is_https {
+                let existing_h2 = {
+                    let guard = self.h2_conn.lock().await;
+                    guard.as_ref().filter(|c| c.is_usable()).cloned()
+                };
+                if let Some(c) = existing_h2 {
+                    match self.send_h2(upstream_id, &c, wire.clone()).await {
+                        DohDirectOutcome::Ok(msg) => return Ok(msg),
+                        DohDirectOutcome::AppErr(e) => return Err(e),
+                        DohDirectOutcome::TransportErr(e) => {
+                            self.invalidate_h2(&c).await;
+                            if attempt == 0 {
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+
+            // Fast path 2: warm idle HTTP/1.1 keep-alive connection.
+            if let Some(mut c) = self.pop_h1_idle().await {
+                let (outcome, keep) = self.send_h1(upstream_id, &mut c, wire.clone()).await;
+                if keep {
+                    self.return_h1_idle(c).await;
+                }
+                match outcome {
+                    DohDirectOutcome::Ok(msg) => return Ok(msg),
+                    DohDirectOutcome::AppErr(e) => return Err(e),
+                    DohDirectOutcome::TransportErr(e) => {
+                        if attempt == 0 {
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+
+            // Cold dial path.
+            if self.is_https && !self.prefer_h1.load(Ordering::Relaxed) {
+                // Serialize cold H2 connect so concurrent misses coalesce onto one TLS+H2 session.
+                let mut guard = self.h2_conn.lock().await;
+                if let Some(c) = guard.as_ref().filter(|c| c.is_usable()).cloned() {
+                    drop(guard);
+                    match self.send_h2(upstream_id, &c, wire.clone()).await {
+                        DohDirectOutcome::Ok(msg) => return Ok(msg),
+                        DohDirectOutcome::AppErr(e) => return Err(e),
+                        DohDirectOutcome::TransportErr(e) => {
+                            self.invalidate_h2(&c).await;
+                            if attempt == 0 {
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+
+                let tcp = dial_tcp_with_egress(
+                    self.target.current_addr(),
+                    &self.server_name,
+                    &self.egress,
+                )
+                .await?;
+                let sni = ServerName::try_from(self.server_name.clone()).map_err(|_| {
+                    RigelError::Network(format!("invalid TLS SNI '{}'", self.server_name))
+                })?;
+                let tls = self
+                    .connector
+                    .connect(sni, tcp)
+                    .await
+                    .map_err(|e| RigelError::Network(format!("direct DoH TLS failed: {e}")))?;
+
+                let negotiated_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+                if negotiated_h2 {
+                    let mut h2_builder =
+                        hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+                    h2_builder
+                        .timer(TokioTimer::new())
+                        .keep_alive_interval(Some(Duration::from_secs(20)))
+                        .keep_alive_timeout(Duration::from_secs(10))
+                        .keep_alive_while_idle(true);
+                    let (sender, conn) = h2_builder
+                        .handshake(TokioIo::new(tls))
+                        .await
+                        .map_err(|e| {
+                            RigelError::Network(format!("direct DoH H2 handshake failed: {e}"))
+                        })?;
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    let fresh = Arc::new(H2Conn {
+                        sender,
+                        created_at: Instant::now(),
+                    });
+                    *guard = Some(fresh.clone());
+                    drop(guard);
+
+                    match self.send_h2(upstream_id, &fresh, wire.clone()).await {
+                        DohDirectOutcome::Ok(msg) => return Ok(msg),
+                        DohDirectOutcome::AppErr(e) => return Err(e),
+                        DohDirectOutcome::TransportErr(e) => {
+                            self.invalidate_h2(&fresh).await;
+                            if attempt == 0 {
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    self.prefer_h1.store(true, Ordering::Relaxed);
+                    drop(guard);
+                    let (sender, conn) =
+                        hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                            .await
+                            .map_err(|e| {
+                                RigelError::Network(format!("direct DoH HTTP handshake failed: {e}"))
+                            })?;
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    let now = Instant::now();
+                    let mut h1 = H1Conn {
+                        sender,
+                        created_at: now,
+                        last_used: now,
+                    };
+                    let (outcome, keep) = self.send_h1(upstream_id, &mut h1, wire.clone()).await;
+                    if keep {
+                        self.return_h1_idle(h1).await;
+                    }
+                    match outcome {
+                        DohDirectOutcome::Ok(msg) => return Ok(msg),
+                        DohDirectOutcome::AppErr(e) => return Err(e),
+                        DohDirectOutcome::TransportErr(e) => return Err(e),
+                    }
+                }
+            } else {
+                let tcp = dial_tcp_with_egress(
+                    self.target.current_addr(),
+                    &self.server_name,
+                    &self.egress,
+                )
+                .await?;
+                let mut h1 = if self.is_https {
+                    let sni = ServerName::try_from(self.server_name.clone()).map_err(|_| {
+                        RigelError::Network(format!("invalid TLS SNI '{}'", self.server_name))
+                    })?;
+                    let tls = self
+                        .connector
+                        .connect(sni, tcp)
+                        .await
+                        .map_err(|e| RigelError::Network(format!("direct DoH TLS failed: {e}")))?;
+                    let (sender, conn) =
+                        hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                            .await
+                            .map_err(|e| {
+                                RigelError::Network(format!("direct DoH HTTP handshake failed: {e}"))
+                            })?;
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    let now = Instant::now();
+                    H1Conn {
+                        sender,
+                        created_at: now,
+                        last_used: now,
+                    }
+                } else {
+                    let (sender, conn) =
+                        hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+                            .await
+                            .map_err(|e| {
+                                RigelError::Network(format!("direct DoH HTTP handshake failed: {e}"))
+                            })?;
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    let now = Instant::now();
+                    H1Conn {
+                        sender,
+                        created_at: now,
+                        last_used: now,
+                    }
+                };
+                let (outcome, keep) = self.send_h1(upstream_id, &mut h1, wire.clone()).await;
+                if keep {
+                    self.return_h1_idle(h1).await;
+                }
+                match outcome {
+                    DohDirectOutcome::Ok(msg) => return Ok(msg),
+                    DohDirectOutcome::AppErr(e) => return Err(e),
+                    DohDirectOutcome::TransportErr(e) => return Err(e),
+                }
+            }
+        }
+        Err(RigelError::Network("direct DoH pool retry exhausted".into()))
+    }
 }
 
 enum TransportKind {
@@ -688,8 +1118,8 @@ enum TransportKind {
     Doh {
         url: String,
         client: reqwest::Client,
-        /// Direct hyper+TLS connector used when `so_mark`, `bind_interface`, `bind_ip`, or `proxy` is configured.
-        direct: Option<DirectDohTarget>,
+        /// Persistent H2/H1.1 pool used when `dscp`, `so_mark`, `bind_interface`, `bind_ip`, or `proxy` is configured.
+        direct: Option<DirectDohPool>,
     },
     Doh3 {
         pool: QuicPool,
@@ -859,14 +1289,21 @@ impl UpstreamTransport {
                     Some(p) => format!("{host}:{p}"),
                     None => host.to_string(),
                 };
-                let tls = build_client_tls_config(vec![b"http/1.1".to_vec()]);
-                Some(DirectDohTarget {
+                let h2_uri = format!("{}://{}{}", parsed.scheme(), host_header, path_and_query);
+                let tls = build_client_tls_config(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+                Some(DirectDohPool {
                     target,
                     is_https: parsed.scheme() == "https",
                     host_header,
                     path_and_query,
+                    h2_uri,
                     server_name: host.to_string(),
                     connector: TlsConnector::from(tls),
+                    egress: egress.clone(),
+                    idle_timeout,
+                    h2_conn: Mutex::new(None),
+                    h1_idle: Mutex::new(Vec::new()),
+                    prefer_h1: AtomicBool::new(false),
                 })
             } else {
                 None
@@ -1280,94 +1717,10 @@ impl UpstreamTransport {
 
     async fn query_doh_direct(
         &self,
-        direct: &DirectDohTarget,
+        direct: &DirectDohPool,
         wire: Vec<u8>,
     ) -> Result<Message> {
-        let tcp =
-            dial_tcp_with_egress(direct.target.current_addr(), &direct.server_name, &self.egress)
-                .await?;
-        let req = hyper::Request::builder()
-            .method(hyper::Method::POST)
-            .uri(&direct.path_and_query)
-            .header("host", &direct.host_header)
-            .header("content-type", "application/dns-message")
-            .header("accept", "application/dns-message")
-            .header("content-length", wire.len().to_string())
-            .body(Full::new(Bytes::from(wire)))
-            .map_err(|e| RigelError::Network(format!("DoH request build failed: {e}")))?;
-
-        let resp = if direct.is_https {
-            let sni = ServerName::try_from(direct.server_name.clone()).map_err(|_| {
-                RigelError::Network(format!("invalid TLS SNI '{}'", direct.server_name))
-            })?;
-            let tls = direct
-                .connector
-                .connect(sni, tcp)
-                .await
-                .map_err(|e| RigelError::Network(format!("direct DoH TLS failed: {e}")))?;
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-                .await
-                .map_err(|e| RigelError::Network(format!("direct DoH HTTP handshake failed: {e}")))?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender
-                .send_request(req)
-                .await
-                .map_err(|e| RigelError::Network(format!("direct DoH send failed: {e}")))?
-        } else {
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
-                .await
-                .map_err(|e| RigelError::Network(format!("direct DoH HTTP handshake failed: {e}")))?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender
-                .send_request(req)
-                .await
-                .map_err(|e| RigelError::Network(format!("direct DoH send failed: {e}")))?
-        };
-
-        if !resp.status().is_success() {
-            return Err(RigelError::Network(format!(
-                "DoH upstream '{}' HTTP {}",
-                self.id,
-                resp.status()
-            )));
-        }
-        let ctype = resp
-            .headers()
-            .get(hyper::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !ctype
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .eq_ignore_ascii_case("application/dns-message")
-        {
-            return Err(RigelError::Network(format!(
-                "DoH upstream '{}' returned invalid Content-Type '{ctype}'",
-                self.id
-            )));
-        }
-        let mut body_stream = resp.into_body();
-        let mut body = Vec::with_capacity(512);
-        while let Some(frame) = body_stream.frame().await {
-            let frame =
-                frame.map_err(|e| RigelError::Network(format!("DoH body read failed: {e}")))?;
-            if let Ok(data) = frame.into_data() {
-                if body.len() + data.len() > MAX_DNS_WIRE_BYTES {
-                    return Err(RigelError::Network(format!(
-                        "DoH upstream '{}' response exceeded 65535 bytes",
-                        self.id
-                    )));
-                }
-                body.extend_from_slice(&data);
-            }
-        }
-        decode_message(&body).map_err(RigelError::from)
+        direct.query(&self.id, wire).await
     }
 }
 
